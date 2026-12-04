@@ -31,10 +31,76 @@ const EXTRA_KEYWORDS = (process.env.EXTRA_RECEIPT_KEYWORDS || '')
   .filter(Boolean);
 
 let whatsappStatus = 'starting';
+let latestQr = '';
+let cachedGroups = [];
 const startedAt = Date.now();
-const activeAiProvider = OPENROUTER_API_KEY ? `openrouter (${OPENROUTER_MODEL})` : GEMINI_API_KEY ? `gemini (${GEMINI_MODEL})` : 'none';
+const activeAiProvider = OPENROUTER_API_KEY
+  ? `openrouter (${OPENROUTER_MODEL})`
+  : GEMINI_API_KEY
+  ? `gemini (${GEMINI_MODEL})`
+  : 'none';
 
-// خادم HTTP خفيف لـ Render وفحص الحالة والتنشيط كل 5 دقائق
+function escHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderQrPage() {
+  if (whatsappStatus === 'connected') {
+    const groupsHtml = cachedGroups.length
+      ? cachedGroups
+          .map(
+            (g) => `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 12px;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:8px;background:#f8fafc;">
+            <div style="text-align:right;">
+              <div style="font-weight:bold;color:#0f172a;">${escHtml(g.subject)}</div>
+              <div style="font-family:monospace;font-size:12px;color:#475569;direction:ltr;">${escHtml(g.id)}</div>
+            </div>
+            <button onclick="navigator.clipboard.writeText('${escHtml(g.id)}');this.textContent='تم النسخ ✓';" style="padding:6px 12px;border:none;border-radius:8px;background:#059669;color:#fff;font-weight:bold;cursor:pointer;">نسخ</button>
+          </div>`
+          )
+          .join('')
+      : '<p style="color:#64748b;">جاري تحميل المجموعات... أعد تحديث الصفحة خلال ثوانٍ.</p>';
+
+    return `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>حالة واتساب</title></head>
+    <body style="font-family:sans-serif;background:#f1f5f9;margin:0;padding:20px;display:flex;justify-content:center;">
+      <div style="background:#fff;border-radius:16px;padding:24px;max-width:520px;width:100%;box-shadow:0 4px 16px rgba(0,0,0,0.06);">
+        <h2 style="color:#059669;margin-top:0;">✓ متصل بواتساب بنجاح</h2>
+        <p style="color:#334155;font-size:14px;">المجموعة المراقبة حاليًا: <strong style="direction:ltr;display:inline-block;">${escHtml(TARGET_GROUP_JID || 'غير محددة بعد — انسخ المعرف أدناه وضعه في TARGET_GROUP_JID في Render')}</strong></p>
+        <h3 style="margin-top:20px;font-size:15px;">مجموعاتك المتاحة:</h3>
+        ${groupsHtml}
+      </div>
+    </body></html>`;
+  }
+
+  if (!latestQr) {
+    return `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="3"><title>تجهيز رمز QR</title></head>
+    <body style="font-family:sans-serif;background:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;">
+      <div style="background:#fff;border-radius:16px;padding:28px;max-width:420px;width:100%;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,0.06);">
+        <h2 style="margin-top:0;">جاري توليد رمز QR...</h2>
+        <p style="color:#64748b;font-size:14px;">تتحدّث هذه الصفحة تلقائيًا كل 3 ثوانٍ (الحالة: ${escHtml(whatsappStatus)})</p>
+      </div>
+    </body></html>`;
+  }
+
+  const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=320x320&margin=12&data=${encodeURIComponent(latestQr)}`;
+  return `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>مسح رمز QR لواتساب</title></head>
+  <body style="font-family:sans-serif;background:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;">
+    <div style="background:#fff;border-radius:18px;padding:24px;max-width:420px;width:100%;text-align:center;box-shadow:0 4px 20px rgba(0,0,0,0.08);">
+      <h2 style="margin-top:0;color:#0f172a;">امسح رمز QR من واتساب</h2>
+      <p style="color:#475569;font-size:13px;line-height:1.6;">افتح واتساب على الرقم الثانوي ← <strong>الأجهزة المرتبطة</strong> ← <strong>ربط جهاز</strong> ← وجّه الكاميرا نحو الرمز:</p>
+      <div style="margin:16px auto;display:inline-block;padding:10px;background:#fff;border:2px solid #e2e8f0;border-radius:14px;">
+        <img src="${qrImgUrl}" width="280" height="280" alt="WhatsApp QR Code" style="display:block;" />
+      </div>
+      <p style="color:#64748b;font-size:12px;">تتحدّث الصفحة تلقائيًا كل 15 ثانية؛ وبعد المسح ستظهر لك قائمة المجموعات هنا مباشرة.</p>
+    </div>
+  </body></html>`;
+}
+
+// خادم HTTP لـ Render وفحص الحالة وصفحة QR الواضحة
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || '/').split('?')[0];
   if (urlPath === '/' || urlPath === '/health') {
@@ -51,12 +117,17 @@ const server = http.createServer((req, res) => {
     );
     return;
   }
+  if (urlPath === '/qr') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(renderQrPage());
+    return;
+  }
   res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify({ ok: false, error: 'not_found' }));
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[HTTP] خادم فحص الحالة يعمل على المنفذ ${PORT} (المسار: /health)`);
+  console.log(`[HTTP] خادم فحص الحالة يعمل على المنفذ ${PORT} (/health و /qr)`);
 });
 
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
@@ -372,23 +443,24 @@ async function start() {
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) {
       whatsappStatus = 'waiting_qr';
-      console.log('\n[QR] امسح رمز QR التالي من واتساب على الرقم الثانوي:\n');
-      qrcode.generate(qr, { small: true });
+      latestQr = qr;
+      console.log('\n[QR] افتح مسار /qr في المتصفح لمسح رمز QR بوضوح.\n');
     }
     if (connection === 'open') {
       whatsappStatus = 'connected';
+      latestQr = '';
       console.log('\n[متصل] تم الاتصال بواتساب (وضع القراءة فقط) وحفظ الجلسة في Supabase.');
-      if (!TARGET_GROUP_JID) {
-        try {
-          const groups = await sock.groupFetchAllParticipating();
+      try {
+        const groups = await sock.groupFetchAllParticipating();
+        cachedGroups = Object.values(groups).map((g) => ({ id: g.id, subject: g.subject || g.id }));
+        if (!TARGET_GROUP_JID) {
           console.log('\nقائمة المجموعات المتاحة:');
-          Object.values(groups).forEach((g, i) => console.log(`${i + 1}. ${g.subject} --> ${g.id}`));
-          console.log('\nانسخ معرف المجموعة وضعه في TARGET_GROUP_JID داخل متغيرات البيئة في Render ثم أعد التشغيل.');
-        } catch (err) {
-          console.error('[خطأ] تعذر جلب قائمة المجموعات:', err.message);
+          cachedGroups.forEach((g, i) => console.log(`${i + 1}. ${g.subject} --> ${g.id}`));
+        } else {
+          console.log(`[مراقبة] المجموعة: ${TARGET_GROUP_JID}\n`);
         }
-      } else {
-        console.log(`[مراقبة] المجموعة: ${TARGET_GROUP_JID}\n`);
+      } catch (err) {
+        console.error('[خطأ] تعذر جلب قائمة المجموعات:', err.message);
       }
     }
     if (connection === 'close') {
@@ -396,6 +468,7 @@ async function start() {
       const code = lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
         console.log('[تسجيل خروج] جاري مسح الجلسة القديمة من Supabase لتوليد QR جديد...');
+        latestQr = '';
         await clearAll();
         setTimeout(start, 4000);
       } else {
