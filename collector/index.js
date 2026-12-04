@@ -1,18 +1,21 @@
 'use strict';
 
 require('dotenv').config();
-const path = require('path');
+const http = require('http');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const { createClient } = require('@supabase/supabase-js');
 const {
   default: makeWASocket,
-  useMultiFileAuthState,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  initAuthCreds,
+  proto,
+  BufferJSON,
 } = require('@whiskeysockets/baileys');
 
+const PORT = Number(process.env.PORT || 3000);
 const TARGET_GROUP_JID = (process.env.TARGET_GROUP_JID || '').trim();
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
@@ -25,16 +28,128 @@ const EXTRA_KEYWORDS = (process.env.EXTRA_RECEIPT_KEYWORDS || '')
   .map((k) => k.trim())
   .filter(Boolean);
 
+let whatsappStatus = 'starting';
+const startedAt = Date.now();
+
+// خادم HTTP خفيف لـ Render وفحص الحالة والتنشيط كل 5 دقائق
+const server = http.createServer((req, res) => {
+  const urlPath = (req.url || '/').split('?')[0];
+  if (urlPath === '/' || urlPath === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        service: 'whatsapp-receipt-collector',
+        whatsapp_status: whatsappStatus,
+        target_group_configured: Boolean(TARGET_GROUP_JID),
+        uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
+      })
+    );
+    return;
+  }
+  res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[HTTP] خادم فحص الحالة يعمل على المنفذ ${PORT} (المسار: /health)`);
+});
+
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-  console.error('[خطأ] يرجى ضبط SUPABASE_URL و SUPABASE_SERVICE_ROLE_KEY في ملف .env');
-  process.exit(1);
+  console.error('[خطأ] يرجى ضبط SUPABASE_URL و SUPABASE_SERVICE_ROLE_KEY في متغيرات البيئة');
+  whatsappStatus = 'missing_supabase_env';
+  return;
 }
 if (!GEMINI_API_KEY) {
-  console.error('[خطأ] يرجى ضبط GEMINI_API_KEY في ملف .env لتفريغ الإيصالات');
-  process.exit(1);
+  console.error('[خطأ] يرجى ضبط GEMINI_API_KEY في متغيرات البيئة لتفريغ الإيصالات');
+  whatsappStatus = 'missing_gemini_env';
+  return;
 }
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+
+// حفظ واسترجاع جلسة واتساب داخل جدول whatsapp_auth في Supabase
+async function useSupabaseAuthState() {
+  const readData = async (key) => {
+    const { data, error } = await supabase
+      .from('whatsapp_auth')
+      .select('data')
+      .eq('id', key)
+      .maybeSingle();
+    if (error || !data) return null;
+    return JSON.parse(JSON.stringify(data.data), BufferJSON.reviver);
+  };
+
+  const writeData = async (key, value) => {
+    const serialized = JSON.parse(JSON.stringify(value, BufferJSON.replacer));
+    const { error } = await supabase
+      .from('whatsapp_auth')
+      .upsert(
+        { id: key, data: serialized, updated_at: new Date().toISOString() },
+        { onConflict: 'id' }
+      );
+    if (error) {
+      console.error(`[Auth] تعذر حفظ ${key}:`, error.message);
+    }
+  };
+
+  const removeData = async (key) => {
+    const { error } = await supabase.from('whatsapp_auth').delete().eq('id', key);
+    if (error) {
+      console.error(`[Auth] تعذر حذف ${key}:`, error.message);
+    }
+  };
+
+  const creds = (await readData('creds')) || initAuthCreds();
+
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async (type, ids) => {
+          const out = {};
+          const keysToFetch = ids.map((id) => `${type}-${id}`);
+          const { data, error } = await supabase
+            .from('whatsapp_auth')
+            .select('id, data')
+            .in('id', keysToFetch);
+
+          if (!error && Array.isArray(data)) {
+            const byId = new Map(data.map((row) => [row.id, row.data]));
+            for (const id of ids) {
+              const raw = byId.get(`${type}-${id}`);
+              if (raw !== undefined) {
+                let value = JSON.parse(JSON.stringify(raw), BufferJSON.reviver);
+                if (type === 'app-state-sync-key' && value) {
+                  value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                }
+                out[id] = value;
+              }
+            }
+          }
+          return out;
+        },
+        set: async (data) => {
+          const tasks = [];
+          for (const category of Object.keys(data)) {
+            for (const id of Object.keys(data[category])) {
+              const value = data[category][id];
+              const key = `${category}-${id}`;
+              tasks.push(value ? writeData(key, value) : removeData(key));
+            }
+          }
+          await Promise.all(tasks);
+        },
+      },
+    },
+    saveCreds: async () => {
+      await writeData('creds', creds);
+    },
+    clearAll: async () => {
+      await supabase.from('whatsapp_auth').delete().neq('id', '');
+    },
+  };
+}
 
 const STRONG_KEYWORDS = [
   'رقم الحوالة', 'رقم السند', 'رقم المرجع', 'رقم العملية', 'رقم الإيصال', 'رقم الايصال',
@@ -190,7 +305,7 @@ async function saveReceiptToSupabase(record) {
 }
 
 async function start() {
-  const { state, saveCreds } = await useMultiFileAuthState('./auth_info');
+  const { state, saveCreds, clearAll } = await useSupabaseAuthState();
   const { version } = await fetchLatestBaileysVersion();
 
   const sock = makeWASocket({
@@ -206,26 +321,36 @@ async function start() {
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) {
-      console.log('\nامسح رمز QR من واتساب على الرقم الثانوي:\n');
+      whatsappStatus = 'waiting_qr';
+      console.log('\n[QR] امسح رمز QR التالي من واتساب على الرقم الثانوي:\n');
       qrcode.generate(qr, { small: true });
     }
     if (connection === 'open') {
-      console.log('\n[متصل] تم الاتصال بواتساب (وضع القراءة فقط) وربطه بـ Supabase.');
+      whatsappStatus = 'connected';
+      console.log('\n[متصل] تم الاتصال بواتساب (وضع القراءة فقط) وحفظ الجلسة في Supabase.');
       if (!TARGET_GROUP_JID) {
-        const groups = await sock.groupFetchAllParticipating();
-        console.log('\nقائمة المجموعات المتاحة:');
-        Object.values(groups).forEach((g, i) => console.log(`${i + 1}. ${g.subject} --> ${g.id}`));
-        console.log('\nانسخ معرف المجموعة وضعه في TARGET_GROUP_JID داخل .env ثم أعد التشغيل.');
+        try {
+          const groups = await sock.groupFetchAllParticipating();
+          console.log('\nقائمة المجموعات المتاحة:');
+          Object.values(groups).forEach((g, i) => console.log(`${i + 1}. ${g.subject} --> ${g.id}`));
+          console.log('\nانسخ معرف المجموعة وضعه في TARGET_GROUP_JID داخل متغيرات البيئة في Render ثم أعد التشغيل.');
+        } catch (err) {
+          console.error('[خطأ] تعذر جلب قائمة المجموعات:', err.message);
+        }
       } else {
         console.log(`[مراقبة] المجموعة: ${TARGET_GROUP_JID}\n`);
       }
     }
     if (connection === 'close') {
+      whatsappStatus = 'disconnected';
       const code = lastDisconnect?.error?.output?.statusCode;
-      if (code !== DisconnectReason.loggedOut) {
-        setTimeout(start, 5000);
+      if (code === DisconnectReason.loggedOut) {
+        console.log('[تسجيل خروج] جاري مسح الجلسة القديمة من Supabase لتوليد QR جديد...');
+        await clearAll();
+        setTimeout(start, 4000);
       } else {
-        console.log('تم تسجيل الخروج؛ احذف مجلد auth_info وأعد التشغيل.');
+        console.log(`[إعادة اتصال] انقطع الاتصال (كود ${code})، جاري المحاولة خلال 5 ثوانٍ...`);
+        setTimeout(start, 5000);
       }
     }
   });
@@ -352,4 +477,7 @@ async function start() {
   });
 }
 
-start();
+start().catch((err) => {
+  whatsappStatus = 'error';
+  console.error('[خطأ في بدء التشغيل]:', err.message);
+});
