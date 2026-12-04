@@ -17,6 +17,8 @@ const {
 
 const PORT = Number(process.env.PORT || 3000);
 const TARGET_GROUP_JID = (process.env.TARGET_GROUP_JID || '').trim();
+const OPENROUTER_API_KEY = (process.env.OPENROUTER_API_KEY || '').trim();
+const OPENROUTER_MODEL = (process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash').trim();
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
@@ -30,6 +32,7 @@ const EXTRA_KEYWORDS = (process.env.EXTRA_RECEIPT_KEYWORDS || '')
 
 let whatsappStatus = 'starting';
 const startedAt = Date.now();
+const activeAiProvider = OPENROUTER_API_KEY ? `openrouter (${OPENROUTER_MODEL})` : GEMINI_API_KEY ? `gemini (${GEMINI_MODEL})` : 'none';
 
 // خادم HTTP خفيف لـ Render وفحص الحالة والتنشيط كل 5 دقائق
 const server = http.createServer((req, res) => {
@@ -41,6 +44,7 @@ const server = http.createServer((req, res) => {
         ok: true,
         service: 'whatsapp-receipt-collector',
         whatsapp_status: whatsappStatus,
+        ai_provider: activeAiProvider,
         target_group_configured: Boolean(TARGET_GROUP_JID),
         uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
       })
@@ -60,9 +64,9 @@ if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
   whatsappStatus = 'missing_supabase_env';
   return;
 }
-if (!GEMINI_API_KEY) {
-  console.error('[خطأ] يرجى ضبط GEMINI_API_KEY في متغيرات البيئة لتفريغ الإيصالات');
-  whatsappStatus = 'missing_gemini_env';
+if (!OPENROUTER_API_KEY && !GEMINI_API_KEY) {
+  console.error('[خطأ] يرجى ضبط OPENROUTER_API_KEY (أو GEMINI_API_KEY) في متغيرات البيئة');
+  whatsappStatus = 'missing_ai_key';
   return;
 }
 
@@ -182,17 +186,18 @@ const ALL_SUPPORTING = SUPPORTING_KEYWORDS.map((k) =>
 
 const EXTRACTION_PROMPT = `أنت نظام متخصص في تفريغ إيصالات التحويلات البنكية والصرافات (بالعربية والإنجليزية).
 افحص المحتوى المرفق (صورة أو ملف PDF أو نص) وحدّد بدقة هل هو إيصال تحويل/دفع مالي فعلي أم لا (is_receipt).
-إذا كان إيصالاً فعلياً، استخرج الحقول التالية بدقة تامة بدون تخمين:
-- sender_name: اسم المرسل / المحوّل (أو "" إذا لم يُذكر).
-- receiver_name: اسم المستلم / المستفيد (أو "" إذا لم يُذكر).
-- amount_numeric: المبلغ كرقم عشري فقط بدون فواصل أو عملة (مثال: 1250.5).
-- currency: العملة بصيغة مختصرة موحدة (مثال: "ر.س" للريال السعودي، "ر.ي" للريال اليمني، "دولار" للدولار).
-- amount_display: المبلغ مع العملة للعرض (مثال: "1,250 ر.س").
-- receipt_date: تاريخ الإيصال (يفضّل YYYY-MM-DD).
-- receipt_time: وقت الإيصال كما ورد (مثال: "10:24 ص" أو "14:30").
-- bank_name: اسم البنك أو الصرافة (مثال: "مصرف الراجحي"، "مصرف الإنماء"، "البنك الأهلي السعودي"، "بنك الكريمي"، "النجم").
-
-أعد كائن JSON صالح فقط.`;
+أعد كائن JSON فقط بدون أي نص خارجي أو علامات markdown، يحتوي المفاتيح التالية بالضبط:
+{
+  "is_receipt": true أو false,
+  "sender_name": "اسم المرسل / المحوّل أو نص فارغ",
+  "receiver_name": "اسم المستلم / المستفيد أو نص فارغ",
+  "amount_numeric": رقم عشري فقط بدون فواصل أو عملة (مثال 1250.5),
+  "currency": "العملة مختصرة مثل ر.س أو ر.ي أو دولار",
+  "amount_display": "المبلغ مع العملة للعرض مثل 1,250 ر.س",
+  "receipt_date": "تاريخ الإيصال ويفضّل YYYY-MM-DD",
+  "receipt_time": "وقت الإيصال كما ورد مثل 10:24 ص",
+  "bank_name": "اسم البنك أو الصرافة مثل مصرف الراجحي أو مصرف الإنماء أو بنك الكريمي"
+}`;
 
 function passesTextPreFilter(rawText) {
   const text = (rawText || '').trim();
@@ -215,6 +220,68 @@ function unwrapMessage(message) {
     return unwrapMessage(message.documentWithCaptionMessage.message);
   }
   return message;
+}
+
+function parseJsonResponse(rawText) {
+  const cleaned = String(rawText || '{}')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const startIdx = cleaned.indexOf('{');
+  const endIdx = cleaned.lastIndexOf('}');
+  const jsonSlice = startIdx !== -1 && endIdx !== -1 ? cleaned.slice(startIdx, endIdx + 1) : cleaned;
+  return JSON.parse(jsonSlice);
+}
+
+async function extractWithOpenRouter({ text, buffer, mimeType }) {
+  const content = [{ type: 'text', text: EXTRACTION_PROMPT }];
+  if (text && text.trim()) {
+    content.push({ type: 'text', text: `النص أو التعليق:\n${text.trim()}` });
+  }
+  if (buffer && mimeType) {
+    const b64 = buffer.toString('base64');
+    if (mimeType === 'application/pdf') {
+      content.push({
+        type: 'file',
+        file: {
+          filename: 'receipt.pdf',
+          file_data: `data:application/pdf;base64,${b64}`,
+        },
+      });
+    } else {
+      content.push({
+        type: 'image_url',
+        image_url: {
+          url: `data:${mimeType};base64,${b64}`,
+        },
+      });
+    }
+  }
+
+  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+      'Content-Type': 'application/json',
+      'X-Title': 'WhatsApp Receipts Collector',
+    },
+    body: JSON.stringify({
+      model: OPENROUTER_MODEL,
+      temperature: 0,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'user', content }],
+    }),
+  });
+
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`OpenRouter API ${res.status}: ${body.slice(0, 200)}`);
+  }
+
+  const data = await res.json();
+  const rawContent = data?.choices?.[0]?.message?.content || '{}';
+  return parseJsonResponse(rawContent);
 }
 
 async function extractWithGemini({ text, buffer, mimeType }) {
@@ -243,31 +310,6 @@ async function extractWithGemini({ text, buffer, mimeType }) {
       generationConfig: {
         temperature: 0,
         responseMimeType: 'application/json',
-        responseSchema: {
-          type: 'OBJECT',
-          properties: {
-            is_receipt: { type: 'BOOLEAN' },
-            sender_name: { type: 'STRING' },
-            receiver_name: { type: 'STRING' },
-            amount_numeric: { type: 'NUMBER' },
-            currency: { type: 'STRING' },
-            amount_display: { type: 'STRING' },
-            receipt_date: { type: 'STRING' },
-            receipt_time: { type: 'STRING' },
-            bank_name: { type: 'STRING' },
-          },
-          required: [
-            'is_receipt',
-            'sender_name',
-            'receiver_name',
-            'amount_numeric',
-            'currency',
-            'amount_display',
-            'receipt_date',
-            'receipt_time',
-            'bank_name',
-          ],
-        },
       },
     }),
   });
@@ -279,7 +321,14 @@ async function extractWithGemini({ text, buffer, mimeType }) {
 
   const data = await res.json();
   const jsonText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-  return JSON.parse(jsonText);
+  return parseJsonResponse(jsonText);
+}
+
+async function extractReceipt(input) {
+  if (OPENROUTER_API_KEY) {
+    return extractWithOpenRouter(input);
+  }
+  return extractWithGemini(input);
 }
 
 async function uploadMediaToSupabase(buffer, folder, ext, mimeType, msgId) {
@@ -305,6 +354,7 @@ async function saveReceiptToSupabase(record) {
 }
 
 async function start() {
+  console.log(`[AI] المزوّد النشط لتفريغ الإيصالات: ${activeAiProvider}`);
   const { state, saveCreds, clearAll } = await useSupabaseAuthState();
   const { version } = await fetchLatestBaileysVersion();
 
@@ -380,7 +430,7 @@ async function start() {
             {},
             { reuploadRequest: sock.updateMediaMessage }
           );
-          const extracted = await extractWithGemini({
+          const extracted = await extractReceipt({
             text: doc.caption || '',
             buffer,
             mimeType: 'application/pdf',
@@ -419,7 +469,7 @@ async function start() {
             {},
             { reuploadRequest: sock.updateMediaMessage }
           );
-          const extracted = await extractWithGemini({
+          const extracted = await extractReceipt({
             text: img.caption || '',
             buffer,
             mimeType: mime,
@@ -450,7 +500,7 @@ async function start() {
         const textBody =
           unwrapped.conversation || unwrapped.extendedTextMessage?.text || '';
         if (textBody && passesTextPreFilter(textBody)) {
-          const extracted = await extractWithGemini({ text: textBody });
+          const extracted = await extractReceipt({ text: textBody });
           if (!extracted.is_receipt) continue;
 
           await saveReceiptToSupabase({
