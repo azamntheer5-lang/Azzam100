@@ -1,0 +1,1278 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+  <title>لوحة إيصالات واتساب — السحب والتفريغ التلقائي</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.1/dist/umd/supabase.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800&display=swap" rel="stylesheet" />
+  <style>
+    body {
+      font-family: 'Tajawal', system-ui, -apple-system, sans-serif;
+      background-color: #f4f6f9;
+      color: #0f172a;
+      overflow-x: hidden;
+    }
+    .receipt-scroll::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .receipt-scroll::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 999px;
+    }
+    .glass-card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }
+    .long-press-target {
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+      touch-action: manipulation;
+    }
+    .long-press-active {
+      transform: scale(0.985);
+      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.35);
+      transition: transform 0.18s ease, box-shadow 0.18s ease;
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased">
+
+  <!-- الشريط العلوي المتجاوب للجوال وسطح المكتب -->
+  <header class="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
+    <div class="max-w-7xl mx-auto px-3 sm:px-6 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div class="flex items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5 sm:gap-3 min-w-0">
+          <div class="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-sm shrink-0">
+            <i data-lucide="receipt-text" class="w-5 h-5"></i>
+          </div>
+          <div class="min-w-0">
+            <h1 class="text-base sm:text-xl font-extrabold text-slate-900 leading-tight truncate">لوحة إيصالات واتساب</h1>
+            <div class="flex items-center gap-1.5 text-[11px] sm:text-xs text-slate-500 truncate">
+              <span id="connectionDot" class="inline-block w-2 h-2 rounded-full bg-amber-500 shrink-0"></span>
+              <span id="connectionLabel" class="truncate">وضع المعاينة التجريبية (بيانات افتراضية)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-2">
+        <button id="btnSimulate" type="button" class="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl text-[11px] sm:text-sm font-bold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 transition">
+          <i data-lucide="plus-circle" class="w-4 h-4 shrink-0"></i>
+          <span class="truncate">محاكاة إيصال</span>
+        </button>
+        <button id="btnExportCsv" type="button" class="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl text-[11px] sm:text-sm font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 transition">
+          <i data-lucide="download" class="w-4 h-4 shrink-0"></i>
+          <span class="truncate">تصدير CSV</span>
+        </button>
+        <button id="btnSupabaseModal" type="button" class="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-sm font-bold bg-slate-900 text-white hover:bg-slate-800 transition shadow-sm">
+          <i data-lucide="database" class="w-4 h-4 shrink-0"></i>
+          <span class="truncate">ربط Supabase</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5 sm:space-y-6">
+
+    <!-- بطاقات الإجمالي العلوي: يومي / أسبوعي / شهري مع التحديث التلقائي والتصفير -->
+    <section aria-label="ملخص الإجماليات" class="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
+      <!-- إجمالي اليوم -->
+      <div class="glass-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between relative overflow-hidden">
+        <div class="flex items-start justify-between gap-2">
+          <div class="flex items-center gap-2.5 sm:gap-3">
+            <div class="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+              <i data-lucide="calendar-check" class="w-5 h-5 sm:w-6 sm:h-6"></i>
+            </div>
+            <div>
+              <p class="text-xs sm:text-sm font-bold text-slate-500">إجمالي اليوم</p>
+              <span id="dailyCount" class="text-xs text-emerald-700 font-semibold">0 إيصال</span>
+            </div>
+          </div>
+          <button type="button" data-reset-period="daily" class="btn-reset inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition">
+            <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+            <span>تصفير</span>
+          </button>
+        </div>
+        <div id="dailyTotal" class="mt-3 sm:mt-4 space-y-1 text-xl sm:text-2xl font-extrabold text-slate-900">0</div>
+        <p id="dailyResetMeta" class="mt-2.5 text-[11px] text-slate-400">يُحتسب منذ بداية اليوم</p>
+      </div>
+
+      <!-- إجمالي الأسبوع -->
+      <div class="glass-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between relative overflow-hidden">
+        <div class="flex items-start justify-between gap-2">
+          <div class="flex items-center gap-2.5 sm:gap-3">
+            <div class="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+              <i data-lucide="calendar-range" class="w-5 h-5 sm:w-6 sm:h-6"></i>
+            </div>
+            <div>
+              <p class="text-xs sm:text-sm font-bold text-slate-500">إجمالي الأسبوع</p>
+              <span id="weeklyCount" class="text-xs text-blue-700 font-semibold">0 إيصال</span>
+            </div>
+          </div>
+          <button type="button" data-reset-period="weekly" class="btn-reset inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition">
+            <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+            <span>تصفير</span>
+          </button>
+        </div>
+        <div id="weeklyTotal" class="mt-3 sm:mt-4 space-y-1 text-xl sm:text-2xl font-extrabold text-slate-900">0</div>
+        <p id="weeklyResetMeta" class="mt-2.5 text-[11px] text-slate-400">يُحتسب منذ بداية الأسبوع</p>
+      </div>
+
+      <!-- إجمالي الشهر -->
+      <div class="glass-card rounded-2xl p-4 sm:p-5 flex flex-col justify-between relative overflow-hidden">
+        <div class="flex items-start justify-between gap-2">
+          <div class="flex items-center gap-2.5 sm:gap-3">
+            <div class="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-violet-50 text-violet-600 flex items-center justify-center shrink-0">
+              <i data-lucide="calendar-days" class="w-5 h-5 sm:w-6 sm:h-6"></i>
+            </div>
+            <div>
+              <p class="text-xs sm:text-sm font-bold text-slate-500">إجمالي الشهر</p>
+              <span id="monthlyCount" class="text-xs text-violet-700 font-semibold">0 إيصال</span>
+            </div>
+          </div>
+          <button type="button" data-reset-period="monthly" class="btn-reset inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition">
+            <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+            <span>تصفير</span>
+          </button>
+        </div>
+        <div id="monthlyTotal" class="mt-3 sm:mt-4 space-y-1 text-xl sm:text-2xl font-extrabold text-slate-900">0</div>
+        <p id="monthlyResetMeta" class="mt-2.5 text-[11px] text-slate-400">يُحتسب منذ بداية الشهر</p>
+      </div>
+    </section>
+
+    <!-- شريط البحث والفلترة المتجاوب -->
+    <section class="glass-card rounded-2xl p-3.5 sm:p-4 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+      <div class="relative flex-1">
+        <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+        <input id="searchInput" type="text" placeholder="ابحث باسم المرسل، المستلم، البنك، المبلغ، أو نص الإيصال..." class="w-full pr-10 pl-4 py-2.5 text-sm rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 bg-slate-50 focus:bg-white transition" />
+      </div>
+
+      <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+        <div id="typeFilterGroup" class="grid grid-cols-4 sm:inline-flex rounded-xl bg-slate-100 p-1">
+          <button type="button" data-type="all" class="type-pill px-3 py-1.5 rounded-lg text-xs font-bold bg-white text-slate-900 shadow-sm">الكل</button>
+          <button type="button" data-type="image" class="type-pill px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900">صور</button>
+          <button type="button" data-type="pdf" class="type-pill px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900">PDF</button>
+          <button type="button" data-type="text" class="type-pill px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900">نص</button>
+        </div>
+
+        <select id="bankFilter" class="px-3 py-2 text-xs sm:text-sm font-bold rounded-xl border border-slate-200 bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500">
+          <option value="all">كل البنوك والصرافات</option>
+        </select>
+      </div>
+    </section>
+
+    <!-- عنوان الأعمدة في الشاشات الكبيرة -->
+    <div class="hidden lg:grid lg:grid-cols-2 gap-4 px-2 text-xs font-extrabold text-slate-500">
+      <div class="flex items-center gap-1.5">
+        <i data-lucide="file-image" class="w-4 h-4 text-emerald-600"></i>
+        <span>الإيصال الأصلي (اضغط مطولاً على الصورة أو ملف PDF للمعاينة في وسط الشاشة)</span>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <i data-lucide="table-properties" class="w-4 h-4 text-blue-600"></i>
+        <span>التفريغ المستخرج تلقائيًا</span>
+      </div>
+    </div>
+
+    <!-- قائمة الإيصالات (يمين: الإيصال الأصلي | يسار: التفريغ) -->
+    <section id="receiptsContainer" class="space-y-4"></section>
+
+  </main>
+
+  <!-- نافذة إعدادات Supabase -->
+  <div id="supabaseModal" class="fixed inset-0 z-50 hidden bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-xl border border-slate-200 space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 class="text-base sm:text-lg font-extrabold text-slate-900">ربط قاعدة بيانات Supabase</h2>
+        <button id="closeSupabaseModal" type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+      <p class="text-xs text-slate-500 leading-relaxed">
+        أدخل رابط مشروعك ومفتاح <span class="font-mono font-bold text-slate-700">anon key</span> من إعدادات Supabase لتفعيل المزامنة الفورية للإيصالات وتصفير العدادات مباشرة من قاعدة البيانات.
+      </p>
+      <form id="supabaseForm" class="space-y-3">
+        <div>
+          <label for="sbUrl" class="block text-xs font-bold text-slate-700 mb-1">Supabase Project URL</label>
+          <input id="sbUrl" type="url" dir="ltr" placeholder="https://xxxxxxxxxxxx.supabase.co" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+        </div>
+        <div>
+          <label for="sbKey" class="block text-xs font-bold text-slate-700 mb-1">Supabase Anon Public Key</label>
+          <input id="sbKey" type="password" dir="ltr" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6..." class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+          <button id="btnDisconnectSupabase" type="button" class="px-3 py-2 rounded-xl text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 transition">
+            العودة لوضع المعاينة
+          </button>
+          <button type="submit" class="px-5 py-2 rounded-xl text-sm font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition shadow-sm">
+            حفظ والاتصال الآن
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- نافذة تأكيد التصفير -->
+  <div id="resetModal" class="fixed inset-0 z-50 hidden bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-xl border border-slate-200 space-y-4">
+      <div class="flex items-center gap-3 text-rose-600">
+        <div class="w-10 h-10 rounded-xl bg-rose-50 flex items-center justify-center shrink-0">
+          <i data-lucide="rotate-ccw" class="w-5 h-5"></i>
+        </div>
+        <h2 id="resetModalTitle" class="text-base sm:text-lg font-extrabold text-slate-900">تأكيد تصفير العداد</h2>
+      </div>
+      <p id="resetModalDesc" class="text-sm text-slate-600 leading-relaxed">
+        سيتم تصفير عداد هذه الفترة ليبدأ الحساب من الصفر ابتداءً من هذه اللحظة، مع بقاء جميع الإيصالات السابقة محفوظة في الأرشيف دون حذف.
+      </p>
+      <div class="flex items-center justify-end gap-2 pt-2">
+        <button id="cancelResetBtn" type="button" class="px-4 py-2 rounded-xl text-sm font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 transition">إلغاء</button>
+        <button id="confirmResetBtn" type="button" class="px-4 py-2 rounded-xl text-sm font-bold bg-rose-600 text-white hover:bg-rose-700 transition">تأكيد التصفير</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- نافذة تعديل بيانات التفريغ -->
+  <div id="editModal" class="fixed inset-0 z-50 hidden bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-xl border border-slate-200 space-y-4 max-h-[90vh] overflow-y-auto">
+      <div class="flex items-center justify-between">
+        <h2 class="text-base sm:text-lg font-extrabold text-slate-900">تعديل بيانات التفريغ</h2>
+        <button id="closeEditModal" type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+      <form id="editForm" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <input id="editId" type="hidden" />
+        <div>
+          <label for="editSender" class="block text-xs font-bold text-slate-700 mb-1">اسم المرسل</label>
+          <input id="editSender" type="text" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+        </div>
+        <div>
+          <label for="editReceiver" class="block text-xs font-bold text-slate-700 mb-1">اسم المستلم</label>
+          <input id="editReceiver" type="text" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+        </div>
+        <div>
+          <label for="editAmount" class="block text-xs font-bold text-slate-700 mb-1">المبلغ (رقم)</label>
+          <input id="editAmount" type="number" step="0.01" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+        </div>
+        <div>
+          <label for="editCurrency" class="block text-xs font-bold text-slate-700 mb-1">العملة</label>
+          <input id="editCurrency" type="text" placeholder="ر.س" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+        </div>
+        <div>
+          <label for="editDate" class="block text-xs font-bold text-slate-700 mb-1">التاريخ</label>
+          <input id="editDate" type="text" dir="ltr" placeholder="2026-12-04" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+        </div>
+        <div>
+          <label for="editTime" class="block text-xs font-bold text-slate-700 mb-1">الوقت</label>
+          <input id="editTime" type="text" dir="ltr" placeholder="14:30" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+        </div>
+        <div class="sm:col-span-2">
+          <label for="editBank" class="block text-xs font-bold text-slate-700 mb-1">اسم البنك / الصرافة</label>
+          <input id="editBank" type="text" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+        </div>
+        <div class="sm:col-span-2 flex justify-end gap-2 pt-2">
+          <button id="cancelEditBtn" type="button" class="px-4 py-2 rounded-xl text-sm font-bold text-slate-600 bg-slate-100 hover:bg-slate-200">إلغاء</button>
+          <button type="submit" class="px-5 py-2 rounded-xl text-sm font-bold bg-emerald-600 text-white hover:bg-emerald-700">حفظ التعديلات</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- نافذة المعاينة المنبثقة بالضغط المطوّل (للصور وملفات PDF): تبقى مفتوحة بعد الإفلات وتُغلق فقط بالضغط خارج مربع الإيصال -->
+  <div id="previewModal" class="fixed inset-0 z-50 hidden bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6">
+    <div id="previewBox" class="bg-white rounded-2xl w-[94vw] sm:w-[86vw] max-w-3xl max-h-[86vh] shadow-2xl border border-slate-200 overflow-hidden flex flex-col">
+      <div class="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <span id="previewTypeBadge" class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-600 text-white shrink-0">صورة</span>
+          <h3 id="previewTitle" class="text-xs sm:text-sm font-extrabold text-slate-900 truncate">معاينة الإيصال</h3>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <a id="previewOpenExternal" href="#" target="_blank" rel="noopener" class="hidden text-xs font-bold text-emerald-700 hover:text-emerald-900 underline">فتح الملف</a>
+          <span class="text-[11px] text-slate-400 hidden sm:inline">اضغط خارج المربع للإغلاق</span>
+        </div>
+      </div>
+      <div id="previewBody" class="p-3 sm:p-5 overflow-auto flex-1 flex items-center justify-center bg-slate-100/70 receipt-scroll"></div>
+    </div>
+  </div>
+
+  <!-- إشعار منبثق -->
+  <div id="toast" class="fixed bottom-4 left-4 right-4 sm:right-auto z-50 hidden bg-slate-900 text-white text-xs sm:text-sm font-bold px-4 py-3 rounded-xl shadow-lg text-center sm:text-right"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      function createSampleReceiptSvg({ bank, color, sender, receiver, amount, date, time, ref }) {
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="330" viewBox="0 0 520 330">
+          <rect width="520" height="330" rx="18" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
+          <rect width="520" height="68" rx="18" fill="${color}"/>
+          <rect y="50" width="520" height="18" fill="${color}"/>
+          <text x="492" y="42" text-anchor="end" fill="#ffffff" font-family="Tajawal, Arial, sans-serif" font-size="22" font-weight="bold">${bank}</text>
+          <text x="28" y="40" text-anchor="start" fill="#e2e8f0" font-family="Arial, sans-serif" font-size="13">إيصال تحويل إلكتروني</text>
+          <rect x="28" y="88" width="464" height="58" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
+          <text x="260" y="125" text-anchor="middle" fill="#0f172a" font-family="Tajawal, Arial, sans-serif" font-size="26" font-weight="bold">${amount}</text>
+          <g font-family="Tajawal, Arial, sans-serif" font-size="15">
+            <text x="492" y="182" text-anchor="end" fill="#64748b">المرسل:</text>
+            <text x="380" y="182" text-anchor="end" fill="#0f172a" font-weight="bold">${sender}</text>
+            <text x="492" y="214" text-anchor="end" fill="#64748b">المستلم:</text>
+            <text x="380" y="214" text-anchor="end" fill="#0f172a" font-weight="bold">${receiver}</text>
+            <text x="492" y="246" text-anchor="end" fill="#64748b">التاريخ والوقت:</text>
+            <text x="380" y="246" text-anchor="end" fill="#0f172a" font-weight="bold">${date} — ${time}</text>
+            <text x="492" y="278" text-anchor="end" fill="#64748b">رقم المرجع:</text>
+            <text x="380" y="278" text-anchor="end" fill="#334155">${ref}</text>
+          </g>
+          <line x1="28" y1="298" x2="492" y2="298" stroke="#e2e8f0" stroke-dasharray="6 4"/>
+          <text x="260" y="318" text-anchor="middle" fill="#16a34a" font-family="Tajawal, Arial, sans-serif" font-size="13" font-weight="bold">✓ عملية تحويل ناجحة</text>
+        </svg>`;
+        return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+      }
+
+      const now = new Date();
+      const todayIso = now.toISOString().slice(0, 10);
+      const twoDaysAgo = new Date(now.getTime() - 2 * 86400000);
+      const tenDaysAgo = new Date(now.getTime() - 10 * 86400000);
+
+      const DEMO_RECEIPTS = [
+        {
+          id: 'demo-1',
+          receipt_type: 'image',
+          sender_name: 'محمد عبدالله السعيد',
+          receiver_name: 'مؤسسة الأفق للخدمات',
+          amount_numeric: 1250,
+          currency: 'ر.س',
+          amount_display: '1,250 ر.س',
+          receipt_date: todayIso,
+          receipt_time: '10:24 ص',
+          bank_name: 'مصرف الراجحي',
+          raw_text: '',
+          file_url: createSampleReceiptSvg({
+            bank: 'مصرف الراجحي',
+            color: '#1d4ed8',
+            sender: 'محمد عبدالله السعيد',
+            receiver: 'مؤسسة الأفق للخدمات',
+            amount: '1,250.00 ر.س',
+            date: todayIso,
+            time: '10:24 ص',
+            ref: 'RJ-90482155',
+          }),
+          created_at: new Date(now.getTime() - 25 * 60000).toISOString(),
+        },
+        {
+          id: 'demo-2',
+          receipt_type: 'pdf',
+          sender_name: 'خالد ناصر الحربي',
+          receiver_name: 'مؤسسة الأفق للخدمات',
+          amount_numeric: 850,
+          currency: 'ر.س',
+          amount_display: '850 ر.س',
+          receipt_date: todayIso,
+          receipt_time: '09:12 ص',
+          bank_name: 'مصرف الإنماء',
+          raw_text: 'إيصال تحويل مصرف الإنماء — رقم المرجع INM-774120 — المبلغ 850.00 ريال سعودي',
+          file_url: '',
+          file_name: 'Alinma_Transfer_774120.pdf',
+          created_at: new Date(now.getTime() - 90 * 60000).toISOString(),
+        },
+        {
+          id: 'demo-3',
+          receipt_type: 'text',
+          sender_name: 'سالم عوض باوزير',
+          receiver_name: 'أحمد علي المنصور',
+          amount_numeric: 450,
+          currency: 'ر.س',
+          amount_display: '450 ر.س',
+          receipt_date: twoDaysAgo.toISOString().slice(0, 10),
+          receipt_time: '06:40 م',
+          bank_name: 'البنك الأهلي السعودي',
+          raw_text:
+            'تم تنفيذ حوالة بنكية بنجاح\nالبنك: البنك الأهلي السعودي (SNB)\nالمرسل: سالم عوض باوزير\nالمستلم: أحمد علي المنصور\nالمبلغ: 450 ريال سعودي\nالتاريخ: ' +
+            twoDaysAgo.toISOString().slice(0, 10) +
+            '\nالوقت: 06:40 م\nرقم العملية: SNB-5519082',
+          file_url: '',
+          created_at: twoDaysAgo.toISOString(),
+        },
+        {
+          id: 'demo-4',
+          receipt_type: 'image',
+          sender_name: 'فهد عبدالرحمن القحطاني',
+          receiver_name: 'مؤسسة الأفق للخدمات',
+          amount_numeric: 2100,
+          currency: 'ر.س',
+          amount_display: '2,100 ر.س',
+          receipt_date: tenDaysAgo.toISOString().slice(0, 10),
+          receipt_time: '03:15 م',
+          bank_name: 'مصرف الراجحي',
+          raw_text: '',
+          file_url: createSampleReceiptSvg({
+            bank: 'مصرف الراجحي',
+            color: '#1e40af',
+            sender: 'فهد عبدالرحمن القحطاني',
+            receiver: 'مؤسسة الأفق للخدمات',
+            amount: '2,100.00 ر.س',
+            date: tenDaysAgo.toISOString().slice(0, 10),
+            time: '03:15 م',
+            ref: 'RJ-88210419',
+          }),
+          created_at: tenDaysAgo.toISOString(),
+        },
+      ];
+
+      const state = {
+        mode: 'demo',
+        supabaseClient: null,
+        realtimeChannel: null,
+        receipts: [...DEMO_RECEIPTS],
+        resets: { daily: null, weekly: null, monthly: null },
+        filters: { search: '', type: 'all', bank: 'all' },
+        pendingResetPeriod: null,
+        previewOpenedAt: 0,
+      };
+
+      const el = {
+        connectionDot: document.getElementById('connectionDot'),
+        connectionLabel: document.getElementById('connectionLabel'),
+        btnSimulate: document.getElementById('btnSimulate'),
+        btnExportCsv: document.getElementById('btnExportCsv'),
+        btnSupabaseModal: document.getElementById('btnSupabaseModal'),
+        dailyTotal: document.getElementById('dailyTotal'),
+        dailyCount: document.getElementById('dailyCount'),
+        dailyResetMeta: document.getElementById('dailyResetMeta'),
+        weeklyTotal: document.getElementById('weeklyTotal'),
+        weeklyCount: document.getElementById('weeklyCount'),
+        weeklyResetMeta: document.getElementById('weeklyResetMeta'),
+        monthlyTotal: document.getElementById('monthlyTotal'),
+        monthlyCount: document.getElementById('monthlyCount'),
+        monthlyResetMeta: document.getElementById('monthlyResetMeta'),
+        searchInput: document.getElementById('searchInput'),
+        bankFilter: document.getElementById('bankFilter'),
+        receiptsContainer: document.getElementById('receiptsContainer'),
+        supabaseModal: document.getElementById('supabaseModal'),
+        closeSupabaseModal: document.getElementById('closeSupabaseModal'),
+        supabaseForm: document.getElementById('supabaseForm'),
+        sbUrl: document.getElementById('sbUrl'),
+        sbKey: document.getElementById('sbKey'),
+        btnDisconnectSupabase: document.getElementById('btnDisconnectSupabase'),
+        resetModal: document.getElementById('resetModal'),
+        resetModalTitle: document.getElementById('resetModalTitle'),
+        cancelResetBtn: document.getElementById('cancelResetBtn'),
+        confirmResetBtn: document.getElementById('confirmResetBtn'),
+        editModal: document.getElementById('editModal'),
+        closeEditModal: document.getElementById('closeEditModal'),
+        cancelEditBtn: document.getElementById('cancelEditBtn'),
+        editForm: document.getElementById('editForm'),
+        editId: document.getElementById('editId'),
+        editSender: document.getElementById('editSender'),
+        editReceiver: document.getElementById('editReceiver'),
+        editAmount: document.getElementById('editAmount'),
+        editCurrency: document.getElementById('editCurrency'),
+        editDate: document.getElementById('editDate'),
+        editTime: document.getElementById('editTime'),
+        editBank: document.getElementById('editBank'),
+        previewModal: document.getElementById('previewModal'),
+        previewBox: document.getElementById('previewBox'),
+        previewTypeBadge: document.getElementById('previewTypeBadge'),
+        previewTitle: document.getElementById('previewTitle'),
+        previewOpenExternal: document.getElementById('previewOpenExternal'),
+        previewBody: document.getElementById('previewBody'),
+        toast: document.getElementById('toast'),
+      };
+
+      let toastTimer = null;
+      function showToast(msg) {
+        el.toast.textContent = msg;
+        el.toast.classList.remove('hidden');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.toast.classList.add('hidden'), 3200);
+      }
+
+      function escapeHtml(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function getPeriodStart(period) {
+        const d = new Date();
+        if (period === 'daily') {
+          d.setHours(0, 0, 0, 0);
+        } else if (period === 'weekly') {
+          const day = d.getDay();
+          const diffToSat = (day + 1) % 7;
+          d.setDate(d.getDate() - diffToSat);
+          d.setHours(0, 0, 0, 0);
+        } else if (period === 'monthly') {
+          d.setDate(1);
+          d.setHours(0, 0, 0, 0);
+        }
+        const resetIso = state.resets[period];
+        if (resetIso) {
+          const resetDate = new Date(resetIso);
+          if (!isNaN(resetDate.getTime()) && resetDate > d) {
+            return resetDate;
+          }
+        }
+        return d;
+      }
+
+      function computePeriodSummary(period) {
+        const start = getPeriodStart(period);
+        const byCurrency = {};
+        let count = 0;
+
+        for (const r of state.receipts) {
+          const ts = new Date(r.created_at);
+          if (isNaN(ts.getTime()) || ts < start) continue;
+          count += 1;
+          const num = Number(r.amount_numeric) || 0;
+          const cur = (r.currency || 'ر.س').trim() || 'ر.س';
+          byCurrency[cur] = (byCurrency[cur] || 0) + num;
+        }
+        return { count, entries: Object.entries(byCurrency) };
+      }
+
+      function renderTotalsHtml(entries) {
+        if (!entries.length) {
+          return '<div class="text-xl sm:text-2xl font-extrabold text-slate-900">0</div>';
+        }
+        return entries
+          .map(([cur, val]) => {
+            const formatted = val.toLocaleString('en-US', {
+              minimumFractionDigits: val % 1 === 0 ? 0 : 2,
+              maximumFractionDigits: 2,
+            });
+            return `<div class="flex items-baseline gap-1.5"><span>${formatted}</span><span class="text-xs sm:text-sm font-bold text-slate-500">${escapeHtml(cur)}</span></div>`;
+          })
+          .join('');
+      }
+
+      function formatResetTime(iso) {
+        if (!iso) return null;
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) return null;
+        return d.toLocaleString('ar-SA', {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+      }
+
+      function renderSummaryCards() {
+        const daily = computePeriodSummary('daily');
+        const weekly = computePeriodSummary('weekly');
+        const monthly = computePeriodSummary('monthly');
+
+        el.dailyTotal.innerHTML = renderTotalsHtml(daily.entries);
+        el.dailyCount.textContent = `${daily.count} إيصال`;
+        el.dailyResetMeta.textContent = state.resets.daily
+          ? `آخر تصفير: ${formatResetTime(state.resets.daily)}`
+          : 'يُحتسب تلقائيًا منذ بداية اليوم';
+
+        el.weeklyTotal.innerHTML = renderTotalsHtml(weekly.entries);
+        el.weeklyCount.textContent = `${weekly.count} إيصال`;
+        el.weeklyResetMeta.textContent = state.resets.weekly
+          ? `آخر تصفير: ${formatResetTime(state.resets.weekly)}`
+          : 'يُحتسب تلقائيًا منذ بداية الأسبوع';
+
+        el.monthlyTotal.innerHTML = renderTotalsHtml(monthly.entries);
+        el.monthlyCount.textContent = `${monthly.count} إيصال`;
+        el.monthlyResetMeta.textContent = state.resets.monthly
+          ? `آخر تصفير: ${formatResetTime(state.resets.monthly)}`
+          : 'يُحتسب تلقائيًا منذ بداية الشهر';
+      }
+
+      function syncBankFilterOptions() {
+        const current = state.filters.bank;
+        const banks = Array.from(
+          new Set(state.receipts.map((r) => (r.bank_name || '').trim()).filter(Boolean))
+        ).sort();
+
+        el.bankFilter.innerHTML =
+          '<option value="all">كل البنوك والصرافات</option>' +
+          banks
+            .map(
+              (b) =>
+                `<option value="${escapeHtml(b)}" ${
+                  b === current ? 'selected' : ''
+                }>${escapeHtml(b)}</option>`
+            )
+            .join('');
+      }
+
+      function getFilteredReceipts() {
+        const q = state.filters.search.trim().toLowerCase();
+        return state.receipts
+          .filter((r) => {
+            if (state.filters.type !== 'all' && r.receipt_type !== state.filters.type) return false;
+            if (state.filters.bank !== 'all' && (r.bank_name || '').trim() !== state.filters.bank) return false;
+            if (q) {
+              const hay = [
+                r.sender_name,
+                r.receiver_name,
+                r.bank_name,
+                r.amount_display,
+                r.receipt_date,
+                r.raw_text,
+              ]
+                .join(' ')
+                .toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+      }
+
+      // فتح نافذة المعاينة الوسطية (للصور وملفات PDF)
+      function openReceiptPreview(receiptId) {
+        const r = state.receipts.find((x) => String(x.id) === String(receiptId));
+        if (!r || (r.receipt_type !== 'image' && r.receipt_type !== 'pdf')) return;
+
+        state.previewOpenedAt = Date.now();
+        el.previewTitle.textContent = `${r.bank_name || 'إيصال'} — ${r.amount_display || ''}`;
+
+        if (r.receipt_type === 'image') {
+          el.previewTypeBadge.textContent = 'صورة';
+          el.previewTypeBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-600 text-white shrink-0';
+          if (r.file_url) {
+            el.previewOpenExternal.href = r.file_url;
+            el.previewOpenExternal.classList.toggle('hidden', r.file_url.startsWith('data:'));
+            el.previewBody.innerHTML = `<img src="${escapeHtml(r.file_url)}" alt="معاينة الإيصال" class="max-w-full max-h-[72vh] rounded-xl shadow-md object-contain bg-white" />`;
+          } else {
+            el.previewOpenExternal.classList.add('hidden');
+            el.previewBody.innerHTML = '<p class="text-sm text-slate-500">لا تتوفر صورة للمعاينة</p>';
+          }
+        } else {
+          el.previewTypeBadge.textContent = 'ملف PDF';
+          el.previewTypeBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-600 text-white shrink-0';
+          if (r.file_url) {
+            el.previewOpenExternal.href = r.file_url;
+            el.previewOpenExternal.classList.remove('hidden');
+            el.previewBody.innerHTML = `<iframe src="${escapeHtml(r.file_url)}" class="w-full h-[70vh] rounded-xl border border-slate-200 bg-white" title="معاينة ملف PDF"></iframe>`;
+          } else {
+            el.previewOpenExternal.classList.add('hidden');
+            el.previewBody.innerHTML = `
+              <div class="w-full max-w-xl bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-7 space-y-4">
+                <div class="flex items-center justify-between border-b border-slate-200 pb-3">
+                  <div>
+                    <p class="text-base sm:text-lg font-extrabold text-slate-900">${escapeHtml(r.bank_name || 'مستند إيصال PDF')}</p>
+                    <p class="text-xs font-mono text-slate-400" dir="ltr">${escapeHtml(r.file_name || 'receipt.pdf')}</p>
+                  </div>
+                  <span class="px-3 py-1 rounded-lg bg-rose-50 text-rose-700 text-xs font-extrabold border border-rose-200">PDF</span>
+                </div>
+                <div class="bg-slate-50 rounded-xl p-4 text-center border border-slate-200">
+                  <p class="text-xs text-slate-500 mb-1">مبلغ التحويل</p>
+                  <p class="text-2xl font-extrabold text-emerald-700">${escapeHtml(r.amount_display || '—')}</p>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm">
+                  <div class="p-3 rounded-xl bg-slate-50 border border-slate-100"><span class="text-slate-400 block text-[11px]">المرسل</span><strong class="text-slate-900">${escapeHtml(r.sender_name || '—')}</strong></div>
+                  <div class="p-3 rounded-xl bg-slate-50 border border-slate-100"><span class="text-slate-400 block text-[11px]">المستلم</span><strong class="text-slate-900">${escapeHtml(r.receiver_name || '—')}</strong></div>
+                  <div class="p-3 rounded-xl bg-slate-50 border border-slate-100"><span class="text-slate-400 block text-[11px]">التاريخ</span><strong class="text-slate-900" dir="ltr">${escapeHtml(r.receipt_date || '—')}</strong></div>
+                  <div class="p-3 rounded-xl bg-slate-50 border border-slate-100"><span class="text-slate-400 block text-[11px]">الوقت</span><strong class="text-slate-900">${escapeHtml(r.receipt_time || '—')}</strong></div>
+                </div>
+                <p class="text-xs text-slate-600 leading-relaxed bg-rose-50/50 border border-rose-100 rounded-xl p-3">${escapeHtml(r.raw_text || '')}</p>
+              </div>
+            `;
+          }
+        }
+
+        el.previewModal.classList.remove('hidden');
+      }
+
+      function renderOriginalPanel(r) {
+        if (r.receipt_type === 'image') {
+          const imgSrc = r.file_url || '';
+          return `
+            <div data-preview-id="${escapeHtml(r.id)}" class="long-press-target relative group rounded-xl overflow-hidden border border-slate-200 bg-slate-50 cursor-pointer">
+              ${
+                imgSrc
+                  ? `<img src="${escapeHtml(imgSrc)}" alt="صورة الإيصال" draggable="false" class="w-full max-h-64 sm:max-h-72 object-contain bg-white pointer-events-none" />`
+                  : `<div class="h-44 flex items-center justify-center text-slate-400 text-xs">لا تتوفر صورة للمعاينة</div>`
+              }
+              <span class="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-600 text-white shadow-sm pointer-events-none">صورة</span>
+              <span class="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-lg text-[10px] sm:text-[11px] font-bold bg-slate-900/75 text-white pointer-events-none">اضغط مطولاً للفتح</span>
+            </div>
+          `;
+        }
+
+        if (r.receipt_type === 'pdf') {
+          return `
+            <div data-preview-id="${escapeHtml(r.id)}" class="long-press-target rounded-xl border border-rose-200 bg-gradient-to-br from-rose-50/80 to-white p-4 flex flex-col justify-between min-h-[200px] sm:min-h-[220px] cursor-pointer relative">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-600 text-white shrink-0">ملف PDF</span>
+                <span class="text-[11px] font-mono text-slate-500 truncate" dir="ltr">${escapeHtml(r.file_name || 'receipt.pdf')}</span>
+              </div>
+              <div class="my-3.5 p-3 rounded-xl bg-white border border-slate-200 text-xs text-slate-700 leading-relaxed pointer-events-none">
+                <p class="font-bold text-slate-900 mb-1 flex items-center gap-1.5">
+                  <i data-lucide="file-text" class="w-4 h-4 text-rose-600"></i>
+                  <span>مستند إيصال PDF</span>
+                </p>
+                <p class="line-clamp-3">${escapeHtml(r.raw_text || 'ملف إيصال PDF محفوظ وجاهز للمعاينة الكاملة.')}</p>
+              </div>
+              <div class="flex items-center justify-between text-[11px]">
+                <span class="text-slate-400">معاينة سريعة</span>
+                <span class="px-2.5 py-1 rounded-lg font-bold bg-rose-600/90 text-white">اضغط مطولاً لفتح PDF</span>
+              </div>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="rounded-xl border border-emerald-200 bg-[#e7f8ee] p-3.5 sm:p-4 flex flex-col justify-between min-h-[200px]">
+            <div class="flex items-center justify-between mb-2">
+              <span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-700 text-white">إيصال نصي</span>
+              <button type="button" data-copy-text="${escapeHtml(r.raw_text || '')}" class="js-copy-text inline-flex items-center gap-1 text-xs font-bold text-emerald-800 hover:text-emerald-950">
+                <i data-lucide="copy" class="w-3.5 h-3.5"></i> نسخ النص
+              </button>
+            </div>
+            <pre class="whitespace-pre-wrap font-sans text-xs sm:text-sm text-slate-800 leading-relaxed bg-white/85 rounded-xl p-3 border border-emerald-100 receipt-scroll max-h-60 overflow-y-auto">${escapeHtml(r.raw_text || '')}</pre>
+          </div>
+        `;
+      }
+
+      function renderReceiptsList() {
+        const list = getFilteredReceipts();
+        if (!list.length) {
+          el.receiptsContainer.innerHTML = `
+            <div class="glass-card rounded-2xl p-8 sm:p-10 text-center space-y-2">
+              <p class="text-base font-bold text-slate-700">لا توجد إيصالات مطابقة للبحث الحالي</p>
+              <p class="text-xs text-slate-400">جرّب تغيير الفلتر أو الضغط على «محاكاة إيصال» لتجربة التحديث الفوري.</p>
+            </div>
+          `;
+          return;
+        }
+
+        el.receiptsContainer.innerHTML = list
+          .map((r) => {
+            const amountText =
+              r.amount_display ||
+              `${Number(r.amount_numeric || 0).toLocaleString('en-US')} ${r.currency || 'ر.س'}`;
+            return `
+              <article class="glass-card rounded-2xl p-3.5 sm:p-5 grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5 items-stretch">
+                <!-- اليمين: الإيصال الأصلي -->
+                <div class="flex flex-col justify-between">
+                  ${renderOriginalPanel(r)}
+                </div>
+
+                <!-- اليسار: التفريغ المستخرج -->
+                <div class="flex flex-col justify-between bg-slate-50/80 rounded-xl border border-slate-200/80 p-3.5 sm:p-4 space-y-3.5">
+                  <div class="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
+                    <span class="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-full text-xs font-extrabold bg-blue-50 text-blue-700 border border-blue-200 truncate">
+                      <i data-lucide="landmark" class="w-3.5 h-3.5 shrink-0"></i>
+                      <span class="truncate">${escapeHtml(r.bank_name || 'غير محدد')}</span>
+                    </span>
+                    <div class="flex items-center gap-1 shrink-0">
+                      <button type="button" data-edit-id="${escapeHtml(r.id)}" class="js-edit-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-white hover:text-slate-900 border border-transparent hover:border-slate-200 transition">
+                        <i data-lucide="pencil" class="w-3.5 h-3.5"></i> تعديل
+                      </button>
+                      <button type="button" data-delete-id="${escapeHtml(r.id)}" class="js-delete-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold text-rose-600 hover:bg-rose-50 transition">
+                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> حذف
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="grid grid-cols-2 gap-2.5 sm:gap-3 text-xs sm:text-sm">
+                    <div class="bg-white rounded-xl p-2.5 sm:p-3 border border-slate-200/70">
+                      <p class="text-[11px] font-bold text-slate-400 mb-0.5">اسم المرسل</p>
+                      <p class="font-bold text-slate-900 break-words">${escapeHtml(r.sender_name || '—')}</p>
+                    </div>
+                    <div class="bg-white rounded-xl p-2.5 sm:p-3 border border-slate-200/70">
+                      <p class="text-[11px] font-bold text-slate-400 mb-0.5">اسم المستلم</p>
+                      <p class="font-bold text-slate-900 break-words">${escapeHtml(r.receiver_name || '—')}</p>
+                    </div>
+                    <div class="bg-emerald-50/70 rounded-xl p-3 border border-emerald-200/80 col-span-2 flex items-center justify-between">
+                      <div>
+                        <p class="text-[11px] font-bold text-emerald-700 mb-0.5">المبلغ</p>
+                        <p class="text-lg sm:text-xl font-extrabold text-emerald-900">${escapeHtml(amountText)}</p>
+                      </div>
+                      <i data-lucide="banknote" class="w-6 h-6 sm:w-7 sm:h-7 text-emerald-500"></i>
+                    </div>
+                    <div class="bg-white rounded-xl p-2.5 sm:p-3 border border-slate-200/70">
+                      <p class="text-[11px] font-bold text-slate-400 mb-0.5">التاريخ</p>
+                      <p class="font-bold text-slate-800" dir="ltr">${escapeHtml(r.receipt_date || '—')}</p>
+                    </div>
+                    <div class="bg-white rounded-xl p-2.5 sm:p-3 border border-slate-200/70">
+                      <p class="text-[11px] font-bold text-slate-400 mb-0.5">الوقت</p>
+                      <p class="font-bold text-slate-800">${escapeHtml(r.receipt_time || '—')}</p>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            `;
+          })
+          .join('');
+
+        if (window.lucide) window.lucide.createIcons();
+      }
+
+      function renderAll() {
+        renderSummaryCards();
+        syncBankFilterOptions();
+        renderReceiptsList();
+      }
+
+      // منطق الضغط المطوّل (380ms) على الصور وملفات PDF مع بقاء النافذة مفتوحة بعد الإفلات
+      let longPressTimer = null;
+      let activePressTarget = null;
+      let pressStartX = 0;
+      let pressStartY = 0;
+
+      function cancelLongPress() {
+        if (longPressTimer) {
+          clearTimeout(longPressTimer);
+          longPressTimer = null;
+        }
+        if (activePressTarget) {
+          activePressTarget.classList.remove('long-press-active');
+          activePressTarget = null;
+        }
+      }
+
+      el.receiptsContainer.addEventListener('pointerdown', (e) => {
+        const target = e.target.closest('.long-press-target[data-preview-id]');
+        if (!target) return;
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+        cancelLongPress();
+        activePressTarget = target;
+        pressStartX = e.clientX;
+        pressStartY = e.clientY;
+        target.classList.add('long-press-active');
+
+        const previewId = target.dataset.previewId;
+        longPressTimer = setTimeout(() => {
+          target.classList.remove('long-press-active');
+          activePressTarget = null;
+          longPressTimer = null;
+          openReceiptPreview(previewId);
+        }, 380);
+      });
+
+      el.receiptsContainer.addEventListener('pointermove', (e) => {
+        if (!longPressTimer) return;
+        const dx = Math.abs(e.clientX - pressStartX);
+        const dy = Math.abs(e.clientY - pressStartY);
+        if (dx > 12 || dy > 12) cancelLongPress();
+      });
+
+      el.receiptsContainer.addEventListener('pointerup', cancelLongPress);
+      el.receiptsContainer.addEventListener('pointercancel', cancelLongPress);
+      el.receiptsContainer.addEventListener('pointerleave', cancelLongPress);
+
+      // منع قائمة المتصفح الافتراضية عند الضغط المطوّل على الجوال
+      el.receiptsContainer.addEventListener('contextmenu', (e) => {
+        if (e.target.closest('.long-press-target')) {
+          e.preventDefault();
+        }
+      });
+
+      // إغلاق نافذة المعاينة فقط عند الضغط على أي منطقة خارج مربع الإيصال (وليس عند الإفلات)
+      el.previewModal.addEventListener('click', (e) => {
+        if (Date.now() - state.previewOpenedAt < 250) return;
+        if (!el.previewBox.contains(e.target)) {
+          el.previewModal.classList.add('hidden');
+          el.previewBody.innerHTML = '';
+        }
+      });
+
+      async function connectSupabase(url, key) {
+        if (!window.supabase) {
+          showToast('تعذر تحميل مكتبة Supabase في المتصفح.');
+          return;
+        }
+        try {
+          if (state.realtimeChannel && state.supabaseClient) {
+            state.supabaseClient.removeChannel(state.realtimeChannel);
+          }
+          const client = window.supabase.createClient(url, key);
+          const [{ data: receiptsData, error: rErr }, { data: resetsData, error: cErr }] =
+            await Promise.all([
+              client
+                .from('receipts')
+                .select('*')
+                .order('created_at', { ascending: false })
+                .limit(500),
+              client.from('counter_resets').select('*'),
+            ]);
+
+          if (rErr) throw rErr;
+          if (cErr) throw cErr;
+
+          state.supabaseClient = client;
+          state.mode = 'supabase';
+          state.receipts = receiptsData || [];
+          state.resets = { daily: null, weekly: null, monthly: null };
+          (resetsData || []).forEach((row) => {
+            if (row.period_key in state.resets) {
+              state.resets[row.period_key] = row.reset_at;
+            }
+          });
+
+          try {
+            localStorage.setItem('sb_receipts_url', url);
+            localStorage.setItem('sb_receipts_key', key);
+          } catch (_) {}
+
+          el.connectionDot.className = 'inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0';
+          el.connectionLabel.textContent = 'متصل بـ Supabase — تحديث تلقائي مباشر';
+
+          state.realtimeChannel = client
+            .channel('receipts-live')
+            .on(
+              'postgres_changes',
+              { event: '*', schema: 'public', table: 'receipts' },
+              async () => {
+                const { data } = await client
+                  .from('receipts')
+                  .select('*')
+                  .order('created_at', { ascending: false })
+                  .limit(500);
+                if (data) {
+                  state.receipts = data;
+                  renderAll();
+                  showToast('تم تحديث الإيصالات والإجماليات تلقائيًا');
+                }
+              }
+            )
+            .on(
+              'postgres_changes',
+              { event: '*', schema: 'public', table: 'counter_resets' },
+              async () => {
+                const { data } = await client.from('counter_resets').select('*');
+                if (data) {
+                  data.forEach((row) => {
+                    if (row.period_key in state.resets) {
+                      state.resets[row.period_key] = row.reset_at;
+                    }
+                  });
+                  renderSummaryCards();
+                }
+              }
+            )
+            .subscribe();
+
+          renderAll();
+          el.supabaseModal.classList.add('hidden');
+          showToast('تم الاتصال بـ Supabase بنجاح');
+        } catch (err) {
+          showToast('فشل الاتصال بـ Supabase: ' + (err.message || 'تحقق من الرابط والمفتاح'));
+        }
+      }
+
+      async function executeReset(period) {
+        const nowIso = new Date().toISOString();
+        if (state.mode === 'supabase' && state.supabaseClient) {
+          const { error } = await state.supabaseClient
+            .from('counter_resets')
+            .upsert({ period_key: period, reset_at: nowIso }, { onConflict: 'period_key' });
+          if (error) {
+            showToast('تعذر حفظ التصفير في Supabase: ' + error.message);
+            return;
+          }
+        }
+        state.resets[period] = nowIso;
+        renderSummaryCards();
+        const names = { daily: 'اليومي', weekly: 'الأسبوعي', monthly: 'الشهري' };
+        showToast(`تم تصفير الإجمالي ${names[period]} بنجاح`);
+      }
+
+      let simCounter = 1;
+      function simulateIncomingReceipt() {
+        const samples = [
+          {
+            receipt_type: 'text',
+            sender_name: 'عبدالعزيز صالح العمري',
+            receiver_name: 'مؤسسة الأفق للخدمات',
+            amount_numeric: 600,
+            currency: 'ر.س',
+            amount_display: '600 ر.س',
+            bank_name: 'مصرف الإنماء',
+            raw_text: `إشعار تحويل مصرف الإنماء\nالمرسل: عبدالعزيز صالح العمري\nالمستلم: مؤسسة الأفق للخدمات\nالمبلغ: 600 ر.س\nالتاريخ: ${new Date().toISOString().slice(0, 10)}\nالوقت: ${new Date().toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' })}`,
+          },
+          {
+            receipt_type: 'image',
+            sender_name: 'يوسف ماجد الزهراني',
+            receiver_name: 'مؤسسة الأفق للخدمات',
+            amount_numeric: 950,
+            currency: 'ر.س',
+            amount_display: '950 ر.س',
+            bank_name: 'مصرف الراجحي',
+            raw_text: '',
+          },
+          {
+            receipt_type: 'pdf',
+            sender_name: 'عمر حسن باحارث',
+            receiver_name: 'مؤسسة الأفق للخدمات',
+            amount_numeric: 1400,
+            currency: 'ر.س',
+            amount_display: '1,400 ر.س',
+            bank_name: 'بنك الكريمي',
+            file_name: `Kuraimi_Receipt_${1000 + simCounter}.pdf`,
+            raw_text: 'سند حوالة بنك الكريمي — المبلغ 1,400 ر.س',
+          },
+        ];
+        const pick = samples[(simCounter - 1) % samples.length];
+        const tsNow = new Date();
+        const timeStr = tsNow.toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' });
+        const dateStr = tsNow.toISOString().slice(0, 10);
+
+        const newItem = {
+          id: 'sim-' + Date.now() + '-' + simCounter++,
+          ...pick,
+          receipt_date: dateStr,
+          receipt_time: timeStr,
+          file_url:
+            pick.receipt_type === 'image'
+              ? createSampleReceiptSvg({
+                  bank: pick.bank_name,
+                  color: '#0f766e',
+                  sender: pick.sender_name,
+                  receiver: pick.receiver_name,
+                  amount: pick.amount_display,
+                  date: dateStr,
+                  time: timeStr,
+                  ref: 'SIM-' + Math.floor(100000 + Math.random() * 900000),
+                })
+              : '',
+          created_at: tsNow.toISOString(),
+        };
+
+        state.receipts.unshift(newItem);
+        renderAll();
+        showToast(`وصل إيصال جديد (${pick.bank_name} — ${pick.amount_display}) وتم تحديث الإجماليات`);
+      }
+
+      function exportCsv() {
+        const list = getFilteredReceipts();
+        const header = '\uFEFFاسم المرسل,اسم المستلم,المبلغ,العملة,التاريخ,الوقت,اسم البنك,النوع\n';
+        const rows = list
+          .map((r) =>
+            [
+              r.sender_name,
+              r.receiver_name,
+              r.amount_numeric,
+              r.currency,
+              r.receipt_date,
+              r.receipt_time,
+              r.bank_name,
+              r.receipt_type,
+            ]
+              .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
+              .join(',')
+          )
+          .join('\n');
+        const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `receipts_${new Date().toISOString().slice(0, 10)}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showToast('تم تصدير ملف الإكسل CSV بنجاح');
+      }
+
+      el.searchInput.addEventListener('input', (e) => {
+        state.filters.search = e.target.value;
+        renderReceiptsList();
+      });
+
+      el.bankFilter.addEventListener('change', (e) => {
+        state.filters.bank = e.target.value;
+        renderReceiptsList();
+      });
+
+      document.getElementById('typeFilterGroup').addEventListener('click', (e) => {
+        const btn = e.target.closest('.type-pill');
+        if (!btn) return;
+        state.filters.type = btn.dataset.type;
+        document.querySelectorAll('.type-pill').forEach((b) => {
+          const active = b === btn;
+          b.className = active
+            ? 'type-pill px-3 py-1.5 rounded-lg text-xs font-bold bg-white text-slate-900 shadow-sm'
+            : 'type-pill px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900';
+        });
+        renderReceiptsList();
+      });
+
+      document.querySelectorAll('.btn-reset').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const period = btn.dataset.resetPeriod;
+          state.pendingResetPeriod = period;
+          const labels = {
+            daily: 'تصفير إجمالي اليوم',
+            weekly: 'تصفير إجمالي الأسبوع',
+            monthly: 'تصفير إجمالي الشهر',
+          };
+          el.resetModalTitle.textContent = labels[period] || 'تأكيد التصفير';
+          el.resetModal.classList.remove('hidden');
+        });
+      });
+
+      el.cancelResetBtn.addEventListener('click', () => {
+        state.pendingResetPeriod = null;
+        el.resetModal.classList.add('hidden');
+      });
+
+      el.confirmResetBtn.addEventListener('click', async () => {
+        if (state.pendingResetPeriod) {
+          await executeReset(state.pendingResetPeriod);
+        }
+        state.pendingResetPeriod = null;
+        el.resetModal.classList.add('hidden');
+      });
+
+      el.btnSimulate.addEventListener('click', simulateIncomingReceipt);
+      el.btnExportCsv.addEventListener('click', exportCsv);
+
+      el.btnSupabaseModal.addEventListener('click', () => {
+        try {
+          el.sbUrl.value = localStorage.getItem('sb_receipts_url') || '';
+          el.sbKey.value = localStorage.getItem('sb_receipts_key') || '';
+        } catch (_) {}
+        el.supabaseModal.classList.remove('hidden');
+      });
+
+      el.closeSupabaseModal.addEventListener('click', () => {
+        el.supabaseModal.classList.add('hidden');
+      });
+
+      el.supabaseForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const url = el.sbUrl.value.trim();
+        const key = el.sbKey.value.trim();
+        if (!url || !key) {
+          showToast('يرجى إدخال رابط المشروع ومفتاح Anon Key');
+          return;
+        }
+        await connectSupabase(url, key);
+      });
+
+      el.btnDisconnectSupabase.addEventListener('click', () => {
+        if (state.realtimeChannel && state.supabaseClient) {
+          state.supabaseClient.removeChannel(state.realtimeChannel);
+        }
+        state.supabaseClient = null;
+        state.mode = 'demo';
+        state.receipts = [...DEMO_RECEIPTS];
+        state.resets = { daily: null, weekly: null, monthly: null };
+        try {
+          localStorage.removeItem('sb_receipts_url');
+          localStorage.removeItem('sb_receipts_key');
+        } catch (_) {}
+        el.connectionDot.className = 'inline-block w-2 h-2 rounded-full bg-amber-500 shrink-0';
+        el.connectionLabel.textContent = 'وضع المعاينة التجريبية (بيانات افتراضية)';
+        renderAll();
+        el.supabaseModal.classList.add('hidden');
+        showToast('تم الرجوع لوضع المعاينة التجريبية');
+      });
+
+      el.receiptsContainer.addEventListener('click', async (e) => {
+        const copyBtn = e.target.closest('.js-copy-text');
+        if (copyBtn) {
+          const txt = copyBtn.dataset.copyText || '';
+          try {
+            await navigator.clipboard.writeText(txt);
+          } catch (_) {
+            const ta = document.createElement('textarea');
+            ta.value = txt;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+          }
+          showToast('تم نسخ نص الإيصال');
+          return;
+        }
+
+        const editBtn = e.target.closest('.js-edit-btn');
+        if (editBtn) {
+          const item = state.receipts.find((x) => String(x.id) === String(editBtn.dataset.editId));
+          if (!item) return;
+          el.editId.value = item.id;
+          el.editSender.value = item.sender_name || '';
+          el.editReceiver.value = item.receiver_name || '';
+          el.editAmount.value = item.amount_numeric ?? '';
+          el.editCurrency.value = item.currency || 'ر.س';
+          el.editDate.value = item.receipt_date || '';
+          el.editTime.value = item.receipt_time || '';
+          el.editBank.value = item.bank_name || '';
+          el.editModal.classList.remove('hidden');
+          return;
+        }
+
+        const delBtn = e.target.closest('.js-delete-btn');
+        if (delBtn) {
+          const targetId = delBtn.dataset.deleteId;
+          if (state.mode === 'supabase' && state.supabaseClient) {
+            const { error } = await state.supabaseClient.from('receipts').delete().eq('id', targetId);
+            if (error) {
+              showToast('تعذر الحذف: ' + error.message);
+              return;
+            }
+          }
+          state.receipts = state.receipts.filter((x) => String(x.id) !== String(targetId));
+          renderAll();
+          showToast('تم حذف الإيصال وتحديث الإجماليات');
+        }
+      });
+
+      el.closeEditModal.addEventListener('click', () => el.editModal.classList.add('hidden'));
+      el.cancelEditBtn.addEventListener('click', () => el.editModal.classList.add('hidden'));
+
+      el.editForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const id = el.editId.value;
+        const amountNum = Number(el.editAmount.value) || 0;
+        const currency = el.editCurrency.value.trim() || 'ر.س';
+        const updates = {
+          sender_name: el.editSender.value.trim(),
+          receiver_name: el.editReceiver.value.trim(),
+          amount_numeric: amountNum,
+          currency,
+          amount_display: `${amountNum.toLocaleString('en-US')} ${currency}`,
+          receipt_date: el.editDate.value.trim(),
+          receipt_time: el.editTime.value.trim(),
+          bank_name: el.editBank.value.trim(),
+        };
+
+        if (state.mode === 'supabase' && state.supabaseClient) {
+          const { error } = await state.supabaseClient.from('receipts').update(updates).eq('id', id);
+          if (error) {
+            showToast('تعذر حفظ التعديل: ' + error.message);
+            return;
+          }
+        }
+        state.receipts = state.receipts.map((r) =>
+          String(r.id) === String(id) ? { ...r, ...updates } : r
+        );
+        renderAll();
+        el.editModal.classList.add('hidden');
+        showToast('تم حفظ التعديلات وتحديث الإجماليات');
+      });
+
+      renderAll();
+      if (window.lucide) window.lucide.createIcons();
+
+      try {
+        const savedUrl = localStorage.getItem('sb_receipts_url');
+        const savedKey = localStorage.getItem('sb_receipts_key');
+        if (savedUrl && savedKey) {
+          connectSupabase(savedUrl, savedKey);
+        }
+      } catch (_) {}
+    })();
+  </script>
+</body>
+</html>
