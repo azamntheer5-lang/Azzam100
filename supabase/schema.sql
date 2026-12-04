@@ -60,3 +60,11 @@ create policy "public_read_receipts_media" on storage.objects
 
 create policy "service_insert_receipts_media" on storage.objects
   for insert with check (bucket_id = 'receipts-media');
+
+-- 6. جدول حفظ جلسة واتساب لبقاء الاتصال بعد إعادة تشغيل Render
+create table if not exists public.whatsapp_auth (
+  id text primary key,
+  data jsonb not null,
+  updated_at timestamptz not null default now()
+);
+alter table public.whatsapp_auth enable row level security;
