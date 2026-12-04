@@ -63,7 +63,11 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-2">
+      <div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
+        <button id="btnWhatsappModal" type="button" class="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-sm font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition shadow-sm">
+          <i data-lucide="qr-code" class="w-4 h-4 shrink-0"></i>
+          <span class="truncate">ربط واتساب</span>
+        </button>
         <button id="btnSimulate" type="button" class="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl text-[11px] sm:text-sm font-bold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 transition">
           <i data-lucide="plus-circle" class="w-4 h-4 shrink-0"></i>
           <span class="truncate">محاكاة إيصال</span>
@@ -299,6 +303,33 @@
         </div>
       </div>
       <div id="previewBody" class="p-3 sm:p-5 overflow-auto flex-1 flex items-center justify-center bg-slate-100/70 receipt-scroll"></div>
+    </div>
+  </div>
+
+
+  <!-- نافذة ربط واتساب وعرض الباركود واختيار المجموعة مباشرة من الموقع -->
+  <div id="whatsappModal" class="fixed inset-0 z-50 hidden bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-2xl border border-slate-200 space-y-4 max-h-[90vh] overflow-y-auto">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center gap-2">
+          <div class="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
+            <i data-lucide="qr-code" class="w-4 h-4"></i>
+          </div>
+          <h2 class="text-base sm:text-lg font-extrabold text-slate-900">ربط واتساب (باركود)</h2>
+        </div>
+        <button id="closeWhatsappModal" type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <div class="flex gap-2">
+        <input id="collectorUrlInput" type="url" dir="ltr" value="https://whatsapp-receipts-collector.onrender.com" class="flex-1 px-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+        <button id="btnRefreshQr" type="button" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 text-white hover:bg-slate-800 shrink-0">تحديث</button>
+      </div>
+
+      <div id="waModalBody" class="min-h-[240px] flex flex-col items-center justify-center text-center bg-slate-50 rounded-2xl border border-slate-200 p-4 space-y-3">
+        <p class="text-sm font-bold text-slate-600">جاري الاتصال بسيرفر Render وجلب الباركود...</p>
+      </div>
     </div>
   </div>
 
@@ -1265,13 +1296,154 @@
       renderAll();
       if (window.lucide) window.lucide.createIcons();
 
+      // ربط واتساب (جلب الباركود واختيار المجموعة مباشرة من داخل الموقع)
+      const DEFAULT_COLLECTOR_URL = 'https://whatsapp-receipts-collector.onrender.com';
+      const DEFAULT_SUPABASE_URL = 'https://ieejllsbbvfubgullkal.supabase.co';
+      const DEFAULT_SUPABASE_KEY = 'sb_publishable_fqpuQ_QvLXyd8_tbzVmhSQ_6aFSRb5b';
+
+      const btnWhatsappModal = document.getElementById('btnWhatsappModal');
+      const whatsappModal = document.getElementById('whatsappModal');
+      const closeWhatsappModal = document.getElementById('closeWhatsappModal');
+      const collectorUrlInput = document.getElementById('collectorUrlInput');
+      const btnRefreshQr = document.getElementById('btnRefreshQr');
+      const waModalBody = document.getElementById('waModalBody');
+      let waPollTimer = null;
+
+      function getCollectorUrl() {
+        return (collectorUrlInput.value || DEFAULT_COLLECTOR_URL).trim().replace(/\/+$/, '');
+      }
+
+      async function fetchWhatsappStatus() {
+        const base = getCollectorUrl();
+        try {
+          localStorage.setItem('wa_collector_url', base);
+        } catch (_) {}
+        try {
+          const res = await fetch(`${base}/api/whatsapp-status`, { cache: 'no-store' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+
+          if (data.status === 'connected') {
+            const groups = Array.isArray(data.groups) ? data.groups : [];
+            const activeJid = data.target_group_jid || '';
+            const groupsHtml = groups.length
+              ? groups
+                  .map((g) => {
+                    const isSelected = g.id === activeJid;
+                    return `
+                      <div class="w-full flex items-center justify-between gap-2 p-2.5 rounded-xl border ${
+                        isSelected ? 'border-emerald-400 bg-emerald-50' : 'border-slate-200 bg-white'
+                      }">
+                        <div class="text-right min-w-0">
+                          <p class="text-xs font-extrabold text-slate-900 truncate">${escapeHtml(g.subject)}</p>
+                          <p class="text-[10px] font-mono text-slate-400 truncate" dir="ltr">${escapeHtml(g.id)}</p>
+                        </div>
+                        <button type="button" data-select-group="${escapeHtml(g.id)}" class="js-select-group px-2.5 py-1.5 rounded-lg text-[11px] font-bold shrink-0 ${
+                          isSelected
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-slate-900 text-white hover:bg-slate-800'
+                        }">${isSelected ? 'مُفعّلة ✓' : 'اختيار'}</button>
+                      </div>
+                    `;
+                  })
+                  .join('')
+              : '<p class="text-xs text-slate-500">جاري تحميل المجموعات... اضغط تحديث بعد لحظات.</p>';
+
+            waModalBody.innerHTML = `
+              <div class="w-full space-y-3">
+                <div class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-extrabold">
+                  <span>✓ متصل بواتساب بنجاح</span>
+                </div>
+                <p class="text-xs text-slate-600">اختر المجموعة التي تريد سحب الإيصالات منها تلقائيًا:</p>
+                <div class="space-y-2 max-h-64 overflow-y-auto receipt-scroll">${groupsHtml}</div>
+              </div>
+            `;
+            return;
+          }
+
+          if (data.qr_image_url) {
+            waModalBody.innerHTML = `
+              <p class="text-xs text-slate-600 leading-relaxed">افتح واتساب على الرقم الثانوي ← <strong>الأجهزة المرتبطة</strong> ← <strong>ربط جهاز</strong> وامسح الباركود:</p>
+              <div class="bg-white p-2.5 rounded-2xl border-2 border-emerald-200 shadow-sm">
+                <img src="${escapeHtml(data.qr_image_url)}" alt="باركود واتساب" class="w-60 h-60 sm:w-64 sm:h-64 object-contain" />
+              </div>
+              <p class="text-[11px] text-slate-400">يتحدّث الباركود تلقائيًا كل بضع ثوانٍ حتى يتم الربط.</p>
+            `;
+          } else {
+            waModalBody.innerHTML = `
+              <p class="text-sm font-bold text-slate-700">جاري توليد الباركود...</p>
+              <p class="text-xs text-slate-400">الحالة الحالية: ${escapeHtml(data.status || 'starting')}</p>
+            `;
+          }
+        } catch (err) {
+          waModalBody.innerHTML = `
+            <p class="text-xs font-bold text-rose-600">تعذر جلب الباركود حاليًا (قد يكون السيرفر يعيد التشغيل)</p>
+            <p class="text-[11px] text-slate-500">انتظر بضع ثوانٍ ثم اضغط زر «تحديث» بالأعلى.</p>
+          `;
+        }
+      }
+
+      function stopWaPolling() {
+        if (waPollTimer) {
+          clearInterval(waPollTimer);
+          waPollTimer = null;
+        }
+      }
+
+      btnWhatsappModal.addEventListener('click', () => {
+        try {
+          const savedCollector = localStorage.getItem('wa_collector_url');
+          if (savedCollector) collectorUrlInput.value = savedCollector;
+        } catch (_) {}
+        whatsappModal.classList.remove('hidden');
+        waModalBody.innerHTML = '<p class="text-sm font-bold text-slate-600">جاري جلب الباركود...</p>';
+        fetchWhatsappStatus();
+        stopWaPolling();
+        waPollTimer = setInterval(fetchWhatsappStatus, 4000);
+      });
+
+      closeWhatsappModal.addEventListener('click', () => {
+        whatsappModal.classList.add('hidden');
+        stopWaPolling();
+      });
+
+      whatsappModal.addEventListener('click', (e) => {
+        if (e.target === whatsappModal) {
+          whatsappModal.classList.add('hidden');
+          stopWaPolling();
+        }
+      });
+
+      btnRefreshQr.addEventListener('click', fetchWhatsappStatus);
+
+      waModalBody.addEventListener('click', async (e) => {
+        const btn = e.target.closest('.js-select-group');
+        if (!btn) return;
+        const gid = btn.dataset.selectGroup;
+        btn.textContent = 'جاري الحفظ...';
+        try {
+          const res = await fetch(`${getCollectorUrl()}/api/select-group`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ group_jid: gid }),
+          });
+          if (!res.ok) throw new Error('failed');
+          showToast('تم تفعيل مراقبة المجموعة بنجاح!');
+          await fetchWhatsappStatus();
+        } catch (_) {
+          showToast('تعذر حفظ المجموعة، حاول مرة أخرى.');
+        }
+      });
+
       try {
-        const savedUrl = localStorage.getItem('sb_receipts_url');
-        const savedKey = localStorage.getItem('sb_receipts_key');
+        const savedUrl = localStorage.getItem('sb_receipts_url') || DEFAULT_SUPABASE_URL;
+        const savedKey = localStorage.getItem('sb_receipts_key') || DEFAULT_SUPABASE_KEY;
         if (savedUrl && savedKey) {
           connectSupabase(savedUrl, savedKey);
         }
-      } catch (_) {}
+      } catch (_) {
+        connectSupabase(DEFAULT_SUPABASE_URL, DEFAULT_SUPABASE_KEY);
+      }
     })();
   </script>
 </body>
