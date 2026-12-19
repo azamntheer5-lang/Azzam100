@@ -54,6 +54,7 @@ let latestQr = '';
 let cachedGroups = [];
 let activeSock = null;
 let activeClearAll = null;
+let startWhatsApp = null;
 const startedAt = Date.now();
 const stats = { local_parsed: 0, ai_parsed: 0, total_saved: 0, errors: 0 };
 const processedMsgIds = new Set();
@@ -754,15 +755,23 @@ if (require.main === module) {
         res.end(JSON.stringify({ ok: true, already_connected: true }));
         return;
       }
-      if (!activeSock) {
-        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: 'السيرفر يتهيأ الآن، حاول بعد 5 ثوانٍ.' }));
-        return;
-      }
       try {
+        // مسح أي جلسة قديمة عالقة وفتح اتصال جديد نظيف قبل توليد كود الربط
+        if (activeClearAll) await activeClearAll();
+        if (activeSock) {
+          try { activeSock.end(undefined); } catch (_) {}
+          activeSock = null;
+        }
+        if (typeof startWhatsApp === 'function') {
+          await startWhatsApp();
+        }
+        await new Promise((r) => setTimeout(r, 2500));
+        if (!activeSock) {
+          throw new Error('لم يجهز الاتصال بعد، أعد المحاولة خلال ثوانٍ');
+        }
         const rawCode = await activeSock.requestPairingCode(digits);
         const formatted = rawCode && rawCode.length === 8 ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}` : rawCode;
-        console.log(`[Pairing] تم توليد كود ربط للرقم ${digits}`);
+        console.log(`[Pairing] تم توليد كود ربط جديد نظيف للرقم ${digits}`);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: true, code: formatted, raw_code: rawCode }));
       } catch (err) {
@@ -806,7 +815,7 @@ if (require.main === module) {
     console.error('[خطأ] يرجى ضبط SUPABASE_URL و SUPABASE_SERVICE_ROLE_KEY في متغيرات البيئة');
     whatsappStatus = 'missing_supabase_env';
   } else {
-    (async function start() {
+    startWhatsApp = async function start() {
       console.log(`[AI] الوضع الهجين التلقائي نشط (محلي للنصوص/PDF الرقمي + ${activeAiProvider} للصور)`);
       await loadSavedTargetGroup();
       const { state, saveCreds, clearAll } = await useSupabaseAuthState();
@@ -844,6 +853,7 @@ if (require.main === module) {
           }
         }
         if (connection === 'close') {
+          if (activeSock !== sock) return;
           whatsappStatus = 'disconnected';
           const code = lastDisconnect?.error?.output?.statusCode;
           if (code === DisconnectReason.loggedOut) {
@@ -985,7 +995,8 @@ if (require.main === module) {
           }
         }
       });
-    })().catch((err) => {
+    };
+    startWhatsApp().catch((err) => {
       whatsappStatus = 'error';
       console.error('[خطأ في بدء التشغيل]:', err.message);
     });
