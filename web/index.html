@@ -7,6 +7,7 @@
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.1/dist/umd/supabase.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800&display=swap" rel="stylesheet" />
@@ -302,7 +303,7 @@
           <span class="text-[11px] text-slate-400 hidden sm:inline">اضغط خارج المربع للإغلاق</span>
         </div>
       </div>
-      <div id="previewBody" class="p-3 sm:p-5 overflow-auto flex-1 flex items-center justify-center bg-slate-100/70 receipt-scroll"></div>
+      <div id="previewBody" class="p-3 sm:p-5 overflow-auto flex-1 flex items-start justify-center bg-slate-100/70 receipt-scroll"></div>
     </div>
   </div>
 
@@ -680,6 +681,38 @@
           .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
       }
 
+      async function renderPdfInModal(pdfUrl) {
+        const container = document.getElementById('pdfCanvasContainer');
+        if (!container) return;
+        if (!window.pdfjsLib) {
+          container.innerHTML = `<p class="text-xs text-slate-600">تعذر تحميل عارض PDF، يمكنك استخدام زر «فتح الملف» بالأعلى.</p>`;
+          return;
+        }
+        try {
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+            'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+          const loadingTask = window.pdfjsLib.getDocument({ url: pdfUrl, withCredentials: false });
+          const pdf = await loadingTask.promise;
+          container.innerHTML = '';
+          const maxWidth = Math.min(window.innerWidth * 0.86, 700);
+          for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+            const page = await pdf.getPage(pageNum);
+            const baseViewport = page.getViewport({ scale: 1 });
+            const scale = Math.min(2.2, (maxWidth / baseViewport.width) * (window.devicePixelRatio || 1.5));
+            const viewport = page.getViewport({ scale });
+            const canvas = document.createElement('canvas');
+            canvas.width = viewport.width;
+            canvas.height = viewport.height;
+            canvas.className = 'max-w-full h-auto rounded-xl shadow-md bg-white border border-slate-200';
+            const ctx = canvas.getContext('2d');
+            await page.render({ canvasContext: ctx, viewport }).promise;
+            container.appendChild(canvas);
+          }
+        } catch (err) {
+          container.innerHTML = `<div class="p-4 text-center space-y-2"><p class="text-xs font-bold text-rose-600">تعذر العرض المباشر للملف.</p><a href="${escapeHtml(pdfUrl)}" target="_blank" rel="noopener" class="inline-block px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold">فتح ملف PDF</a></div>`;
+        }
+      }
+
       // فتح نافذة المعاينة الوسطية (للصور وملفات PDF)
       function openReceiptPreview(receiptId) {
         const r = state.receipts.find((x) => String(x.id) === String(receiptId));
@@ -705,7 +738,8 @@
           if (r.file_url) {
             el.previewOpenExternal.href = r.file_url;
             el.previewOpenExternal.classList.remove('hidden');
-            el.previewBody.innerHTML = `<iframe src="${escapeHtml(r.file_url)}" class="w-full h-[70vh] rounded-xl border border-slate-200 bg-white" title="معاينة ملف PDF"></iframe>`;
+            el.previewBody.innerHTML = `<div id="pdfCanvasContainer" class="w-full flex flex-col items-center gap-3 py-2"><p class="text-xs font-bold text-slate-500">جاري عرض صفحات ملف PDF...</p></div>`;
+            renderPdfInModal(r.file_url);
           } else {
             el.previewOpenExternal.classList.add('hidden');
             el.previewBody.innerHTML = `
