@@ -222,7 +222,7 @@ const BANK_PATTERNS = [
   { name: 'بنك البلاد', re: /(البلاد|albilad)/i },
   { name: 'بنك الرياض', re: /(بنك\s*الرياض|riyad\s*bank)/i },
   { name: 'البنك العربي الوطني', re: /(العربي\s*الوطني|anb)/i },
-  { name: 'البنك السعودي الأول', re: /(ساب|الاول|الأول|sab\b)/i },
+  { name: 'البنك السعودي الأول', re: /(?:بنك\s*ساب|البنك\s*السعودي\s*الأول|البنك\s*السعودي\s*الاول|(?:^|\s)ساب(?:\s|$)|\bsab\b)/i },
   { name: 'بنك الجزيرة', re: /(الجزيره|الجزيرة|aljazira)/i },
   { name: 'STC Pay', re: /(stc\s*pay|اس\s*تي\s*سي\s*باي)/i },
   { name: 'urpay', re: /(urpay|يورباي)/i },
@@ -342,13 +342,30 @@ function parseAmount(text) {
 
 function parseDate(text) {
   const ascii = toAsciiDigits(stripBidi(text));
+  // 4-digit year: YYYY-MM-DD or YYYY/MM/DD
   const ymd = ascii.match(/\b(20\d{2})[\/\-](0?[1-9]|1[0-2])[\/\-](0?[1-9]|[12]\d|3[01])\b/);
   if (ymd) {
     return `${ymd[1]}-${String(ymd[2]).padStart(2, '0')}-${String(ymd[3]).padStart(2, '0')}`;
   }
+  // 4-digit year: DD-MM-YYYY or DD/MM/YYYY
   const dmy = ascii.match(/\b(0?[1-9]|[12]\d|3[01])[\/\-](0?[1-9]|1[0-2])[\/\-](20\d{2})\b/);
   if (dmy) {
     return `${dmy[3]}-${String(dmy[2]).padStart(2, '0')}-${String(dmy[1]).padStart(2, '0')}`;
+  }
+  // 2-digit year: YY-MM-DD (e.g. 26-10-30) or DD-MM-YY (e.g. 30-10-26)
+  const shortDate = ascii.match(/\b(\d{2})[\/\-](\d{2})[\/\-](\d{2})\b/);
+  if (shortDate) {
+    const a = Number(shortDate[1]);
+    const b = Number(shortDate[2]);
+    const c = Number(shortDate[3]);
+    if (b >= 1 && b <= 12) {
+      if (a >= 20 && a <= 39 && c >= 1 && c <= 31) {
+        return `20${String(a).padStart(2, '0')}-${String(b).padStart(2, '0')}-${String(c).padStart(2, '0')}`;
+      }
+      if (c >= 20 && c <= 39 && a >= 1 && a <= 31) {
+        return `20${String(c).padStart(2, '0')}-${String(b).padStart(2, '0')}-${String(a).padStart(2, '0')}`;
+      }
+    }
   }
   return '';
 }
@@ -373,11 +390,11 @@ function parseReceiptLocally(rawText) {
   const currency = detectCurrency(clean, bank_name);
   const sender_name = extractLabeledName(
     lines,
-    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من\s*حساب|من|sender|from)\s*[:\-]\s*(.+)$/i
+    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من\s*حساب|من|sender|from)(?:\s*[:\-]\s*|\s+)(?!\*?\d{3,})(.+)$/i
   );
   const receiver_name = extractLabeledName(
     lines,
-    /^(?:اسم\s*)?(?:المستلم|المستفيد|إلى|الى|لصالح|receiver|beneficiary|to)\s*[:\-]\s*(.+)$/i
+    /^(?:(?:اسم\s*)?(?:المستلم|المستفيد|إلى|الى|لصالح|receiver|beneficiary|to)(?:\s*[:\-]\s*|\s+)|لـ\s*|ل\s+)(?!حساب|رقم|\*?\d{3,})(.+)$/i
   );
   const receipt_date = parseDate(clean);
   const receipt_time = parseTime(clean);
@@ -579,9 +596,11 @@ async function extractReceiptHybrid({ kind, text, buffer, mimeType }) {
       }
     }
     const combinedText = [extractedPdfText, text || ''].filter(Boolean).join('\n');
+    const hasCorruptedArabicFont = /[\uFB50-\uFDFF\uFE70-\uFEFF]/.test(extractedPdfText) || /[ٮڡ]/.test(extractedPdfText);
     if (combinedText.length >= 25) {
       const local = parseReceiptLocally(combinedText);
-      if (local.confident) {
+      // إذا كان خط PDF العربي مشوّهًا (مثل PDF الراجحي) ولدينا مفتاح ذكاء اصطناعي، نصعّده للـ AI لقراءة الأسماء بدقة 100%
+      if (local.confident && (!hasCorruptedArabicFont || (!OPENROUTER_API_KEY && !GEMINI_API_KEY))) {
         stats.local_parsed += 1;
         return { ...local, source: 'local_pdf' };
       }
