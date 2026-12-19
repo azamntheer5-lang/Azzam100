@@ -359,11 +359,12 @@ function parseDate(text) {
     const b = Number(shortDate[2]);
     const c = Number(shortDate[3]);
     if (b >= 1 && b <= 12) {
-      if (a >= 20 && a <= 39 && c >= 1 && c <= 31) {
-        return `20${String(a).padStart(2, '0')}-${String(b).padStart(2, '0')}-${String(c).padStart(2, '0')}`;
-      }
-      if (c >= 20 && c <= 39 && a >= 1 && a <= 31) {
+      // الأولوية لصيغة اليوم-الشهر-السنة (DD-MM-YY مثل 30-10-26) الشائعة في رسائل البنوك العربية
+      if (c >= 20 && c <= 29 && a >= 1 && a <= 31) {
         return `20${String(c).padStart(2, '0')}-${String(b).padStart(2, '0')}-${String(a).padStart(2, '0')}`;
+      }
+      if (a >= 20 && a <= 29 && c >= 1 && c <= 31) {
+        return `20${String(a).padStart(2, '0')}-${String(b).padStart(2, '0')}-${String(c).padStart(2, '0')}`;
       }
     }
   }
