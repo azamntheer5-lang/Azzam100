@@ -1,6 +1,6 @@
 {
   "name": "whatsapp-supabase-receipt-collector",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "Automatic hybrid (local + AI) read-only WhatsApp group receipt collector pushing to Supabase",
   "main": "index.js",
   "scripts": {
@@ -12,6 +12,7 @@
     "pdf-parse": "^1.1.1",
     "pino": "^9.6.0",
     "qrcode-terminal": "^0.12.0",
-    "baileys": "^7.2.4"
+    "baileys": "^7.2.4",
+    "tesseract.js": "^5.1.1"
   }
 }
