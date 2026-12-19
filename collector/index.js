@@ -12,6 +12,7 @@ const {
   initAuthCreds,
   proto,
   BufferJSON,
+  Browsers,
 } = require('@whiskeysockets/baileys');
 
 let pdfParse = null;
@@ -51,6 +52,8 @@ let activeTargetGroupJid = ENV_TARGET_GROUP_JID;
 let whatsappStatus = 'starting';
 let latestQr = '';
 let cachedGroups = [];
+let activeSock = null;
+let activeClearAll = null;
 const startedAt = Date.now();
 const stats = { local_parsed: 0, ai_parsed: 0, total_saved: 0, errors: 0 };
 const processedMsgIds = new Set();
@@ -733,6 +736,58 @@ if (require.main === module) {
       return;
     }
 
+    if (urlPath === '/api/pair-phone' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const digits = String(body.phone || '').replace(/\D/g, '');
+      if (digits.length < 10 || digits.length > 15) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'رقم الهاتف غير مكتمل — أدخل رمز الدولة مع الرقم كاملًا (مثال لليمن: 96773xxxxxxx أي 12 رقمًا).',
+          })
+        );
+        return;
+      }
+      if (whatsappStatus === 'connected') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, already_connected: true }));
+        return;
+      }
+      if (!activeSock) {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'السيرفر يتهيأ الآن، حاول بعد 5 ثوانٍ.' }));
+        return;
+      }
+      try {
+        const rawCode = await activeSock.requestPairingCode(digits);
+        const formatted = rawCode && rawCode.length === 8 ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}` : rawCode;
+        console.log(`[Pairing] تم توليد كود ربط للرقم ${digits}`);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, code: formatted, raw_code: rawCode }));
+      } catch (err) {
+        console.error('[Pairing Error]:', err.message);
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'تعذر توليد الكود: ' + (err.message || 'تأكد من صحة الرقم وحاول مجددًا') }));
+      }
+      return;
+    }
+
+    if (urlPath === '/api/reset-auth' && req.method === 'POST') {
+      try {
+        if (activeClearAll) await activeClearAll();
+        latestQr = '';
+        whatsappStatus = 'restarting';
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true }));
+        setTimeout(() => process.exit(0), 500);
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
     if (urlPath === '/qr') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(renderQrPage());
@@ -755,16 +810,19 @@ if (require.main === module) {
       console.log(`[AI] الوضع الهجين التلقائي نشط (محلي للنصوص/PDF الرقمي + ${activeAiProvider} للصور)`);
       await loadSavedTargetGroup();
       const { state, saveCreds, clearAll } = await useSupabaseAuthState();
+      activeClearAll = clearAll;
       const { version } = await fetchLatestBaileysVersion();
 
       const sock = makeWASocket({
         version,
         auth: state,
+        browser: Browsers.ubuntu('Chrome'),
         logger: pino({ level: 'silent' }),
         markOnlineOnConnect: false,
         syncFullHistory: false,
         generateHighQualityLinkPreview: false,
       });
+      activeSock = sock;
 
       sock.ev.on('creds.update', saveCreds);
 
