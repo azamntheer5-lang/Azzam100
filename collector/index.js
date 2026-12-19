@@ -4,16 +4,13 @@ require('dotenv').config();
 const http = require('http');
 const pino = require('pino');
 const { createClient } = require('@supabase/supabase-js');
-const {
-  default: makeWASocket,
-  DisconnectReason,
-  downloadMediaMessage,
-  fetchLatestBaileysVersion,
-  initAuthCreds,
-  proto,
-  BufferJSON,
-  Browsers,
-} = require('@whiskeysockets/baileys');
+let _baileysMod = null;
+async function loadBaileys() {
+  if (!_baileysMod) {
+    _baileysMod = await import('baileys');
+  }
+  return _baileysMod;
+}
 
 let pdfParse = null;
 try {
@@ -598,7 +595,7 @@ async function saveReceiptToSupabase(record) {
   stats.total_saved += 1;
 }
 
-async function useSupabaseAuthState() {
+async function useSupabaseAuthState({ BufferJSON, initAuthCreds, proto }) {
   const readData = async (key) => {
     const { data, error } = await supabase
       .from('whatsapp_auth')
@@ -620,10 +617,6 @@ async function useSupabaseAuthState() {
     if (error) console.error(`[Auth] تعذر حفظ ${key}:`, error.message);
   };
 
-  const removeData = async (key) => {
-    await supabase.from('whatsapp_auth').delete().eq('id', key);
-  };
-
   const creds = (await readData('creds')) || initAuthCreds();
 
   return {
@@ -632,6 +625,7 @@ async function useSupabaseAuthState() {
       keys: {
         get: async (type, ids) => {
           const out = {};
+          if (!ids.length) return out;
           const keysToFetch = ids.map((id) => `${type}-${id}`);
           const { data, error } = await supabase
             .from('whatsapp_auth')
@@ -654,15 +648,33 @@ async function useSupabaseAuthState() {
           return out;
         },
         set: async (data) => {
-          const tasks = [];
+          const upserts = [];
+          const deletes = [];
+          const nowIso = new Date().toISOString();
           for (const category of Object.keys(data)) {
             for (const id of Object.keys(data[category])) {
               const value = data[category][id];
               const key = `${category}-${id}`;
-              tasks.push(value ? writeData(key, value) : removeData(key));
+              if (value) {
+                upserts.push({
+                  id: key,
+                  data: JSON.parse(JSON.stringify(value, BufferJSON.replacer)),
+                  updated_at: nowIso,
+                });
+              } else {
+                deletes.push(key);
+              }
             }
           }
-          await Promise.all(tasks);
+          if (upserts.length) {
+            const { error } = await supabase
+              .from('whatsapp_auth')
+              .upsert(upserts, { onConflict: 'id' });
+            if (error) console.error('[Auth] batch upsert error:', error.message);
+          }
+          if (deletes.length) {
+            await supabase.from('whatsapp_auth').delete().in('id', deletes);
+          }
         },
       },
     },
@@ -817,8 +829,18 @@ if (require.main === module) {
   } else {
     startWhatsApp = async function start() {
       console.log(`[AI] الوضع الهجين التلقائي نشط (محلي للنصوص/PDF الرقمي + ${activeAiProvider} للصور)`);
+      const {
+        default: makeWASocket,
+        DisconnectReason,
+        downloadMediaMessage,
+        fetchLatestBaileysVersion,
+        initAuthCreds,
+        proto,
+        BufferJSON,
+        Browsers,
+      } = await loadBaileys();
       await loadSavedTargetGroup();
-      const { state, saveCreds, clearAll } = await useSupabaseAuthState();
+      const { state, saveCreds, clearAll } = await useSupabaseAuthState({ BufferJSON, initAuthCreds, proto });
       activeClearAll = clearAll;
       const { version } = await fetchLatestBaileysVersion();
 
@@ -856,12 +878,16 @@ if (require.main === module) {
           if (activeSock !== sock) return;
           whatsappStatus = 'disconnected';
           const code = lastDisconnect?.error?.output?.statusCode;
+          console.log(`[WhatsApp] انقطع الاتصال (كود ${code})`);
           if (code === DisconnectReason.loggedOut) {
             latestQr = '';
             await clearAll();
-            setTimeout(start, 4000);
+            setTimeout(start, 3000);
+          } else if (code === DisconnectReason.restartRequired || code === 515) {
+            // إعادة اتصال فورية لإتمام شاشة «جارٍ تسجيل الدخول...» بنجاح
+            setTimeout(start, 500);
           } else {
-            setTimeout(start, 5000);
+            setTimeout(start, 4000);
           }
         }
       });
