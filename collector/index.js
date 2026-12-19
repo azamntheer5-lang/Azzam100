@@ -49,6 +49,7 @@ let activeTargetGroupJid = ENV_TARGET_GROUP_JID;
 let whatsappStatus = 'starting';
 let latestQr = '';
 let cachedGroups = [];
+let lastGroupsFetchAt = 0;
 let activeSock = null;
 let activeClearAll = null;
 let startWhatsApp = null;
@@ -718,6 +719,15 @@ if (require.main === module) {
     }
 
     if (urlPath === '/api/whatsapp-status') {
+      if (whatsappStatus === 'connected' && activeSock && Date.now() - lastGroupsFetchAt > 10000) {
+        lastGroupsFetchAt = Date.now();
+        try {
+          const groups = await activeSock.groupFetchAllParticipating();
+          cachedGroups = Object.values(groups).map((g) => ({ id: g.id, subject: g.subject || g.id }));
+        } catch (err) {
+          console.error('[Groups refresh]:', err.message);
+        }
+      }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
