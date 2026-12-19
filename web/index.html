@@ -315,7 +315,7 @@
           <div class="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
             <i data-lucide="qr-code" class="w-4 h-4"></i>
           </div>
-          <h2 class="text-base sm:text-lg font-extrabold text-slate-900">ربط واتساب (باركود)</h2>
+          <h2 class="text-base sm:text-lg font-extrabold text-slate-900">ربط واتساب (رقم الهاتف أو باركود)</h2>
         </div>
         <button id="closeWhatsappModal" type="button" class="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700">
           <i data-lucide="x" class="w-5 h-5"></i>
@@ -327,8 +327,24 @@
         <button id="btnRefreshQr" type="button" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 text-white hover:bg-slate-800 shrink-0">تحديث</button>
       </div>
 
-      <div id="waModalBody" class="min-h-[240px] flex flex-col items-center justify-center text-center bg-slate-50 rounded-2xl border border-slate-200 p-4 space-y-3">
-        <p class="text-sm font-bold text-slate-600">جاري الاتصال بسيرفر Render وجلب الباركود...</p>
+      <!-- الربط السريع برقم الهاتف (كود 8 خانات بدون الحاجة لجوال ثانٍ) -->
+      <div id="pairPhoneBox" class="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-2.5">
+        <p class="text-xs font-extrabold text-emerald-900">الربط السريع برقم الهاتف (من نفس الجوال بدون باركود)</p>
+        <div class="flex gap-2">
+          <input id="pairPhoneInput" type="tel" dir="ltr" placeholder="96773xxxxxxxx" class="flex-1 px-3 py-2 text-xs sm:text-sm rounded-xl border border-emerald-200 bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+          <button id="btnRequestPairCode" type="button" class="px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition shrink-0">استخراج الكود</button>
+        </div>
+        <div id="pairCodeResult" class="hidden rounded-xl bg-white border border-emerald-200 p-3 text-center space-y-2">
+          <p class="text-[11px] text-slate-500">أدخل هذا الكود في واتساب ← الأجهزة المرتبطة ← ربط جهاز ← الربط برقم الهاتف:</p>
+          <div class="flex items-center justify-center gap-2">
+            <span id="pairCodeText" dir="ltr" class="text-2xl font-mono font-extrabold tracking-widest text-emerald-700">----</span>
+            <button id="btnCopyPairCode" type="button" class="px-2.5 py-1 rounded-lg text-xs font-bold bg-slate-900 text-white hover:bg-slate-800">نسخ</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="waModalBody" class="min-h-[200px] flex flex-col items-center justify-center text-center bg-slate-50 rounded-2xl border border-slate-200 p-4 space-y-3">
+        <p class="text-sm font-bold text-slate-600">جاري الاتصال بسيرفر Render...</p>
       </div>
     </div>
   </div>
@@ -1323,6 +1339,7 @@
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
 
+          if (pairPhoneBox) pairPhoneBox.classList.toggle('hidden', data.status === 'connected');
           if (data.status === 'connected') {
             const groups = Array.isArray(data.groups) ? data.groups : [];
             const activeJid = data.target_group_jid || '';
@@ -1412,6 +1429,62 @@
           whatsappModal.classList.add('hidden');
           stopWaPolling();
         }
+      });
+
+      const pairPhoneBox = document.getElementById('pairPhoneBox');
+      const pairPhoneInput = document.getElementById('pairPhoneInput');
+      const btnRequestPairCode = document.getElementById('btnRequestPairCode');
+      const pairCodeResult = document.getElementById('pairCodeResult');
+      const pairCodeText = document.getElementById('pairCodeText');
+      const btnCopyPairCode = document.getElementById('btnCopyPairCode');
+
+      btnRequestPairCode.addEventListener('click', async () => {
+        const phone = (pairPhoneInput.value || '').replace(/\D/g, '');
+        if (phone.length < 10) {
+          showToast('أدخل رقم الهاتف كاملًا مع رمز الدولة بدون + (مثل 96773xxxxxxxx)');
+          return;
+        }
+        btnRequestPairCode.disabled = true;
+        btnRequestPairCode.textContent = 'جاري التوليد...';
+        try {
+          const res = await fetch(`${getCollectorUrl()}/api/pair-phone`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ phone }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            showToast(data.error || 'تعذر توليد الكود، تأكد من الرقم وحاول مجددًا');
+          } else if (data.already_connected) {
+            showToast('واتساب متصل بالفعل!');
+            fetchWhatsappStatus();
+          } else if (data.code) {
+            pairCodeText.textContent = data.code;
+            pairCodeResult.classList.remove('hidden');
+            showToast('تم استخراج الكود — انسخه وأدخله في واتساب الآن');
+          }
+        } catch (_) {
+          showToast('تعذر الاتصال بسيرفر Render، انتظر ثوانٍ ثم حاول مجددًا');
+        } finally {
+          btnRequestPairCode.disabled = false;
+          btnRequestPairCode.textContent = 'استخراج الكود';
+        }
+      });
+
+      btnCopyPairCode.addEventListener('click', async () => {
+        const code = (pairCodeText.textContent || '').replace(/-/g, '').trim();
+        if (!code) return;
+        try {
+          await navigator.clipboard.writeText(code);
+        } catch (_) {
+          const ta = document.createElement('textarea');
+          ta.value = code;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        showToast('تم نسخ كود الربط');
       });
 
       btnRefreshQr.addEventListener('click', fetchWhatsappStatus);
