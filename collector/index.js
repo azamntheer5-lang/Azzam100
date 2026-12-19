@@ -23,6 +23,39 @@ try {
   }
 }
 
+let Tesseract = null;
+try {
+  Tesseract = require('tesseract.js');
+} catch (_) {
+  Tesseract = null;
+}
+
+// طابور تسلسلي للـ OCR المحلي حتى لا يستهلك ذاكرة Render عند وصول عدة صور معًا
+let ocrQueue = Promise.resolve();
+function runLocalImageOcr(buffer) {
+  const job = ocrQueue.then(async () => {
+    if (!Tesseract || !buffer) return '';
+    let worker = null;
+    try {
+      worker = await Tesseract.createWorker(['ara', 'eng'], 1, {
+        cachePath: '/tmp/tesseract-cache',
+        logger: () => {},
+      });
+      const { data } = await worker.recognize(buffer);
+      return (data?.text || '').trim();
+    } catch (err) {
+      console.error('[OCR المحلي] تعذرت قراءة الصورة:', err.message);
+      return '';
+    } finally {
+      if (worker) {
+        try { await worker.terminate(); } catch (_) {}
+      }
+    }
+  });
+  ocrQueue = job.catch(() => {});
+  return job;
+}
+
 process.on('unhandledRejection', (err) => {
   console.error('[تنبيه] unhandledRejection:', err?.message || err);
 });
@@ -558,25 +591,27 @@ async function extractReceiptHybrid({ kind, text, buffer, mimeType }) {
     return { ...ai, source: 'ai_pdf' };
   }
 
-  // 3) الصور: تفريغ مباشر بالذكاء الاصطناعي عند توفر المفتاح، أو حفظ الصورة محليًا دون تجاهلها
+  // 3) الصور: ذكاء اصطناعي عند توفر المفتاح، أو OCR محلي (عربي + إنجليزي) بدون أي مفتاح
   if (OPENROUTER_API_KEY || GEMINI_API_KEY) {
     const ai = await extractWithAi({ text, buffer, mimeType });
     if (ai.is_receipt) stats.ai_parsed += 1;
     return { ...ai, source: 'ai_image' };
   }
-  const captionLocal = text ? parseReceiptLocally(text) : { is_receipt: false };
+  const ocrText = await runLocalImageOcr(buffer);
+  const combined = [ocrText, text || ''].filter(Boolean).join('\n');
+  const parsed = combined ? parseReceiptLocally(combined) : { is_receipt: false };
   stats.local_parsed += 1;
   return {
     is_receipt: true,
-    sender_name: captionLocal.sender_name || '',
-    receiver_name: captionLocal.receiver_name || '',
-    amount_numeric: captionLocal.amount_numeric || 0,
-    currency: captionLocal.currency || 'ر.س',
-    amount_display: captionLocal.amount_display || 'بانتظار التفريغ',
-    receipt_date: captionLocal.receipt_date || new Date().toISOString().slice(0, 10),
-    receipt_time: captionLocal.receipt_time || '',
-    bank_name: captionLocal.bank_name || 'صورة إيصال (أضف مفتاح OpenRouter للتفريغ)',
-    source: 'local_image_saved',
+    sender_name: parsed.sender_name || '',
+    receiver_name: parsed.receiver_name || '',
+    amount_numeric: parsed.amount_numeric || 0,
+    currency: parsed.currency || 'ر.س',
+    amount_display: parsed.amount_display || (parsed.amount_numeric ? `${parsed.amount_numeric} ${parsed.currency || 'ر.س'}` : 'غير مقروء'),
+    receipt_date: parsed.receipt_date || new Date().toISOString().slice(0, 10),
+    receipt_time: parsed.receipt_time || '',
+    bank_name: parsed.bank_name || 'صورة إيصال (OCR محلي)',
+    source: 'local_image_ocr',
   };
 }
 
