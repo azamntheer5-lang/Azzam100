@@ -250,13 +250,15 @@ function passesTextPreFilter(rawText) {
   return score >= TEXT_RECEIPT_MIN_SCORE;
 }
 
-function detectCurrency(text) {
+function detectCurrency(text, bankName = '') {
   const norm = normalizeArabic(text).toLowerCase();
-  if (/(ريال\s*يمني|ر\.?\s*ي\b|\byer\b|يمني)/.test(norm)) return 'ر.ي';
-  if (/(دولار|\busd\b|\$)/.test(norm)) return 'دولار';
+  // الأولوية للريال السعودي واليمني قبل الدولار، وتجنّب أي رمز $ عابر داخل ملفات PDF
   if (/(ريال\s*سعودي|ر\.?\s*س\b|\bsar\b|سعودي)/.test(norm)) return 'ر.س';
+  if (/(ريال\s*يمني|ر\.?\s*ي\b|\byer\b|يمني)/.test(norm)) return 'ر.ي';
   if (/(درهم|\baed\b)/.test(norm)) return 'د.إ';
+  if (/(دولار|\busd\b|\$\s*\d|\d\s*\$)/.test(norm)) return 'دولار';
   if (/(ريال)/.test(norm)) return 'ر.س';
+  if (/(الراجحي|الإنماء|الأهلي|البلاد|الرياض|السعودي|stc|urpay)/i.test(bankName)) return 'ر.س';
   return 'ر.س';
 }
 
@@ -334,8 +336,8 @@ function parseReceiptLocally(rawText) {
 
   const lines = clean.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const amount_numeric = parseAmount(clean);
-  const currency = detectCurrency(clean);
   const bank_name = detectBank(clean);
+  const currency = detectCurrency(clean, bank_name);
   const sender_name = extractLabeledName(
     lines,
     /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من\s*حساب|من|sender|from)\s*[:\-]\s*(.+)$/i
@@ -556,10 +558,26 @@ async function extractReceiptHybrid({ kind, text, buffer, mimeType }) {
     return { ...ai, source: 'ai_pdf' };
   }
 
-  // 3) الصور: تفريغ مباشر بالذكاء الاصطناعي لأعلى دقة
-  const ai = await extractWithAi({ text, buffer, mimeType });
-  if (ai.is_receipt) stats.ai_parsed += 1;
-  return { ...ai, source: 'ai_image' };
+  // 3) الصور: تفريغ مباشر بالذكاء الاصطناعي عند توفر المفتاح، أو حفظ الصورة محليًا دون تجاهلها
+  if (OPENROUTER_API_KEY || GEMINI_API_KEY) {
+    const ai = await extractWithAi({ text, buffer, mimeType });
+    if (ai.is_receipt) stats.ai_parsed += 1;
+    return { ...ai, source: 'ai_image' };
+  }
+  const captionLocal = text ? parseReceiptLocally(text) : { is_receipt: false };
+  stats.local_parsed += 1;
+  return {
+    is_receipt: true,
+    sender_name: captionLocal.sender_name || '',
+    receiver_name: captionLocal.receiver_name || '',
+    amount_numeric: captionLocal.amount_numeric || 0,
+    currency: captionLocal.currency || 'ر.س',
+    amount_display: captionLocal.amount_display || 'بانتظار التفريغ',
+    receipt_date: captionLocal.receipt_date || new Date().toISOString().slice(0, 10),
+    receipt_time: captionLocal.receipt_time || '',
+    bank_name: captionLocal.bank_name || 'صورة إيصال (أضف مفتاح OpenRouter للتفريغ)',
+    source: 'local_image_saved',
+  };
 }
 
 function unwrapMessage(message) {
