@@ -226,6 +226,7 @@ const BANK_PATTERNS = [
   { name: 'بنك الجزيرة', re: /(الجزيره|الجزيرة|aljazira)/i },
   { name: 'STC Pay', re: /(stc\s*pay|اس\s*تي\s*سي\s*باي)/i },
   { name: 'urpay', re: /(urpay|يورباي)/i },
+  { name: 'برق (barq)', re: /(?:\bbarq\b|تطبيق\s*برق|عملية\s*برق)/i },
   { name: 'البسيري للصرافة', re: /(البسيري|بسيري)/i },
   { name: 'الحزمي للصرافة', re: /(الحزمي|حزمي)/i },
   { name: 'بنك التضامن', re: /(التضامن|تضامن)/i },
@@ -304,9 +305,10 @@ function detectBank(text) {
   return labeled ? labeled[1].trim() : '';
 }
 
-function extractLabeledName(lines, labelRegex) {
-  for (const line of lines) {
-    const m = line.match(labelRegex);
+function extractLabeledName(lines, sameLineRegex, standaloneLabelRegex) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const m = line.match(sameLineRegex);
     if (m && m[1]) {
       const cleaned = m[1]
         .replace(/\(.*?\)/g, '')
@@ -314,15 +316,28 @@ function extractLabeledName(lines, labelRegex) {
         .trim();
       if (cleaned.length >= 2 && cleaned.length <= 70) return cleaned;
     }
+    if (standaloneLabelRegex && standaloneLabelRegex.test(line) && i + 1 < lines.length) {
+      const nextLine = lines[i + 1]
+        .replace(/\(.*?\)/g, '')
+        .replace(/\b\d{6,}\b/g, '')
+        .trim();
+      if (
+        nextLine.length >= 2 &&
+        nextLine.length <= 70 &&
+        !/^(?:SA\d{6,}|\d{4,}|المبلغ|البنك|الآيبان|الايبان|التاريخ|الوقت|إلى|الى|من)$/i.test(nextLine)
+      ) {
+        return nextLine;
+      }
+    }
   }
   return '';
 }
 
 function parseAmount(text) {
   const ascii = toAsciiDigits(stripBidi(text));
-  // 1) مبلغ مسبوق بتسمية صريحة
+  // 1) مبلغ مسبوق بتسمية صريحة (في نفس السطر أو السطر الذي يليه مباشرة، مع تجاهل رمز الريال الجديد)
   const labeled = ascii.match(
-    /(?:المبلغ|مبلغ\s*التحويل|مبلغ\s*الحوالة|مبلغ|القيمة|amount|total)\s*[:\-]?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i
+    /(?:المبلغ|مبلغ\s*التحويل|مبلغ\s*الحوالة|مبلغ|القيمة|amount|total)\s*[:\-]?\s*(?:\r?\n\s*)?[^0-9\n]{0,6}([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i
   );
   if (labeled) {
     const num = Number(labeled[1].replace(/,/g, ''));
@@ -391,11 +406,13 @@ function parseReceiptLocally(rawText) {
   const currency = detectCurrency(clean, bank_name);
   const sender_name = extractLabeledName(
     lines,
-    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من\s*حساب|من|sender|from)(?:\s*[:\-]\s*|\s+)(?!\*?\d{3,})(.+)$/i
+    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من\s*حساب|من|sender|from)(?:\s*[:\-]\s*|\s+)(?!\*?\d{3,})(.+)$/i,
+    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من|sender|from)\s*[:\-]?$/i
   );
   const receiver_name = extractLabeledName(
     lines,
-    /^(?:(?:اسم\s*)?(?:المستلم|المستفيد|إلى|الى|لصالح|receiver|beneficiary|to)(?:\s*[:\-]\s*|\s+)|لـ\s*|ل\s+)(?!حساب|رقم|\*?\d{3,})(.+)$/i
+    /^(?:(?:اسم\s*)?(?:المستلم|المستفيد|إلى|الى|لصالح|receiver|beneficiary|to)(?:\s*[:\-]\s*|\s+)|لـ\s*|ل\s+)(?!حساب|رقم|\*?\d{3,})(.+)$/i,
+    /^(?:اسم\s*)?(?:المستلم|المستفيد|إلى|الى|لصالح|receiver|beneficiary|to)\s*[:\-]?$/i
   );
   const receipt_date = parseDate(clean);
   const receipt_time = parseTime(clean);
