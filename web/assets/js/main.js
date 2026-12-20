@@ -1248,8 +1248,10 @@ async function startApp(session) {
   try {
     await loadAll();
   } catch (err) {
-    // مستخدم مسجل لكنه ليس مشرفًا: RLS تمنع البيانات
-    return renderLogin(`لا تملك صلاحية الوصول (${err.message}). تواصل مع مالك النظام.`);
+    app.innerHTML = `<div class="login"><div class="login-card"><div class="brand"><div class="brand-mark">${icon('wallet', 20)}</div><h1>إدارة الحوالات</h1></div><div class="error">تعذر تحميل البيانات: ${esc(err.message)}</div><button class="btn btn-primary" type="button" id="btn-retry-load">إعادة المحاولة</button></div></div>`;
+    const rb = document.getElementById('btn-retry-load');
+    if (rb) rb.addEventListener('click', () => startApp(session));
+    return;
   }
   // لا تنبيهات صوتية لما كان موجودًا قبل فتح الصفحة
   for (const r of S.receipts) if (['other_recipient', 'needs_review'].includes(r.status)) notified.add(r.id);
