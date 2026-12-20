@@ -281,7 +281,7 @@ insert into public.app_settings (key, value) values
   ('timezone', '"Asia/Riyadh"'),
   ('week_start', '0'),
   ('vision_enabled', 'false'),
-  ('late_receipt_policy', '"transaction_date"'),
+  ('late_receipt_policy', '"received_date"'),
   ('alerts', '{"sound": false, "browser": false}')
 on conflict (key) do nothing;
 

@@ -118,7 +118,7 @@ test('integration (Postgres)', { skip: !enabled && 'TEST_PG_URL غير مضبو�
       assert.deepEqual(after.proposed_extraction.manual_conflicts, ['amount']);
     });
 
-    await t.test('الواجهات: بلا دخول 401، غير مشرف 403، مشرف 200، /health مختصرة', async () => {
+    await t.test('الواجهات: وصول مباشر افتراضيًا، ومع REQUIRE_AUTH: بلا دخول 401، غير مشرف 403، مشرف 200، /health مختصرة', async () => {
       const { createHandler } = require('../src/routes/api');
       const fakeWa = { state: { status: 'connected', groups: [], targetGroupJid: null }, publicState: () => ({ status: 'connected' }), qrSvg: async () => null };
       const server = http.createServer(createHandler({ whatsapp: fakeWa, leader: () => true }));
@@ -127,6 +127,11 @@ test('integration (Postgres)', { skip: !enabled && 'TEST_PG_URL غير مضبو�
       try {
         const h = await (await fetch(`${base}/health`)).json();
         assert.deepEqual(Object.keys(h).sort(), ['leader', 'ok', 'version', 'whatsapp']);
+        // الافتراضي الحالي (بطلب المالك): وصول مباشر بلا تسجيل دخول
+        delete process.env.REQUIRE_AUTH;
+        assert.equal((await fetch(`${base}/api/status`)).status, 200);
+        // عند تفعيل REQUIRE_AUTH=true تعود الحماية كاملة
+        process.env.REQUIRE_AUTH = 'true';
         assert.equal((await fetch(`${base}/api/status`)).status, 401);
         assert.equal((await fetch(`${base}/api/status`, { headers: { Authorization: 'Bearer stranger-token' } })).status, 403);
         const ok = await fetch(`${base}/api/status`, { headers: { Authorization: 'Bearer admin-token' } });
@@ -136,6 +141,7 @@ test('integration (Postgres)', { skip: !enabled && 'TEST_PG_URL غير مضبو�
         const cors = await fetch(`${base}/api/status`, { method: 'OPTIONS', headers: { Origin: 'https://evil.example' } });
         assert.equal(cors.headers.get('access-control-allow-origin'), null);
       } finally {
+        delete process.env.REQUIRE_AUTH;
         server.close();
       }
     });

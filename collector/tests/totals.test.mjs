@@ -29,7 +29,7 @@ test('بداية الفترات بتوقيت الرياض، والأسبوع ي�
 });
 
 test('المبالغ غير المؤكدة/المرفوضة/المعلقة/المستبعدة/المكررة/العملات الأخرى لا تُحتسب، وبدون أخطاء فاصلة عائمة', () => {
-  const t = periodTotal(rows, 'aisha', 'day', { now });
+  const t = periodTotal(rows, 'aisha', 'day', { now, policy: 'transaction_date' });
   assert.equal(t.minor, 7530); // 75 + 0.10 + 0.20 = 75.30 بالضبط
   assert.equal(t.count, 3);
   assert.deepEqual(t.otherCurrencies, { YER: 10000 });
@@ -37,15 +37,29 @@ test('المبالغ غير المؤكدة/المرفوضة/المعلقة/ال�
   assert.equal(isCountable(rows[3]), false);
 });
 
-test('سياسة الإيصال المتأخر: حسب تاريخ الحوالة لا يدخل «اليوم» لكنه يدخل الأسبوع/الشهر', () => {
-  assert.equal(periodTotal(rows, 'aisha', 'day', { now }).minor, 7530);
-  assert.equal(periodTotal(rows, 'aisha', 'month', { now }).minor, 7530 + 2000 + 1500);
-  assert.equal(periodTotal(rows, 'aisha', 'day', { now, policy: 'received_date' }).minor, 7530 + 1500);
+test('سياسة الإيصال المتأخر (اختيارية): حسب تاريخ الحوالة لا يدخل «اليوم» لكنه يدخل الأسبوع/الشهر', () => {
+  const policy = 'transaction_date';
+  assert.equal(periodTotal(rows, 'aisha', 'day', { now, policy }).minor, 7530);
+  assert.equal(periodTotal(rows, 'aisha', 'month', { now, policy }).minor, 7530 + 2000 + 1500);
+});
+
+test('الافتراضي: الإيصال يُحتسب في يوم وأسبوع وصوله حتى لو كان تاريخ الحوالة قديمًا', () => {
+  assert.equal(periodTotal(rows, 'aisha', 'day', { now }).minor, 7530 + 1500);
+  // الحالة المبلّغ عنها: حوالة بتاريخ 2026-12-08 أُرسلت للمجموعة اليوم ← تظهر في اليوم والأسبوع والشهر
+  const late = [R({ id: 30, recipient_category: 'aisha', amount: '20.00', transaction_at: '2026-12-08T00:59:00Z', received_at: '2026-12-20T05:14:00Z' })];
+  for (const p of ['day', 'week', 'month']) assert.equal(periodTotal(late, 'aisha', p, { now }).minor, 2000, p);
+  // ومع تصفير اليوم والأسبوع قبل وصوله ما زال يُحتسب لأنه وصل بعد التصفير
+  const resets = lastResets([
+    { recipient_key: 'aisha', period: 'day', reset_at: '2026-12-04T05:20:00Z' },
+    { recipient_key: 'aisha', period: 'week', reset_at: '2026-12-04T05:20:00Z' },
+    { recipient_key: 'aisha', period: 'month', reset_at: '2026-12-19T23:32:00Z' },
+  ]);
+  for (const p of ['day', 'week', 'month']) assert.equal(periodTotal(late, 'aisha', p, { now, resets }).minor, 2000, p);
 });
 
 test('24 تصفير اليوم فقط لا يؤثر على الأسبوع والشهر', () => {
   const resets = lastResets([{ recipient_key: 'aisha', period: 'day', reset_at: '2026-12-20T07:15:00Z' }]);
-  assert.equal(periodTotal(rows, 'aisha', 'day', { now, resets }).minor, 20); // ما وصل بعد التصفير فقط (0.20)؛ إيصال الأمس المتأخر ليس من «اليوم»
+  assert.equal(periodTotal(rows, 'aisha', 'day', { now, resets }).minor, 20 + 1500); // ما وصل بعد التصفير فقط: 0.20 + الإيصال المتأخر الذي وصل 08:00
   assert.equal(periodTotal(rows, 'aisha', 'week', { now, resets }).minor, periodTotal(rows, 'aisha', 'week', { now }).minor);
   assert.equal(periodTotal(rows, 'aisha', 'month', { now, resets }).minor, periodTotal(rows, 'aisha', 'month', { now }).minor);
 });
@@ -56,7 +70,7 @@ test('25 تصفير مستلم واحد لا يؤثر على غيره، والت
   assert.equal(periodTotal(rows, 'aisha', 'day', { now, resets }).minor, 0);
   assert.equal(periodTotal(rows, 'farah', 'day', { now, resets }).minor, 6000);
   const undone = lastResets([{ ...list[0], undone_at: '2026-12-20T08:40:00Z' }]);
-  assert.equal(periodTotal(rows, 'aisha', 'day', { now, resets: undone }).minor, 7530);
+  assert.equal(periodTotal(rows, 'aisha', 'day', { now, resets: undone }).minor, 7530 + 1500);
 });
 
 test('بطاقات المستلمين: «غير الأربعة» و«المراجعة» منفصلة ولا تُحتسب', () => {

@@ -60,7 +60,7 @@ Render ← الخدمة ← **Environment**: أبقِ `SUPABASE_URL` و`SUPABASE
 ثم Manual Deploy من الفرع الجديد (أو بعد الدمج في `main`). أوامر البناء والتشغيل لم تتغير: `npm install` / `npm start`.
 
 ### 6) الواجهة على Vercel
-الدمج في `main` ينشرها تلقائيًا. افتح الموقع وسجّل الدخول بالبريد وكلمة المرور من الخطوة 2.
+الدمج في `main` ينشرها تلقائيًا. الموقع يفتح اللوحة مباشرة بدون صفحة تسجيل دخول (بطلب المالك).
 
 ### 7) تحقّق سريع
 - `https://whatsapp-receipts-collector.onrender.com/health` يجب أن يُظهر `"ok":true`.

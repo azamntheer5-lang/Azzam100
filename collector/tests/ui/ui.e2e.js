@@ -109,10 +109,8 @@ async function newPage(browser, base, data, opts = {}) {
   return { page, ctx };
 }
 
+// الدخول مباشر بلا شاشة تسجيل (بطلب المالك)
 async function login(page) {
-  await page.fill('#email', 'owner@example.com');
-  await page.fill('#password', 'test-password');
-  await page.click('button[type=submit]');
   await page.waitForSelector('.recipients');
 }
 
@@ -128,14 +126,10 @@ const weekCard = (page) => page.locator('.pcard').nth(1).locator('.amount');
 
   // 28: الدخول مطلوب
   const { page: p1, ctx: c1 } = await newPage(browser, base, data);
-  await check('28 بدون تسجيل دخول تظهر صفحة الدخول فقط ولا بيانات', async () => {
-    await p1.waitForSelector('#login-form');
-    assert.equal(await p1.locator('.receipt').count(), 0);
-    await p1.fill('#email', 'owner@example.com');
-    await p1.fill('#password', 'wrong');
-    await p1.click('button[type=submit]');
-    await p1.waitForFunction(() => document.getElementById('login-error').textContent.length > 0);
-    await p1.screenshot({ path: path.join(SHOTS, 'login-desktop.png') });
+  await check('اللوحة تفتح مباشرة بدون صفحة تسجيل دخول ولا زر خروج', async () => {
+    await p1.waitForSelector('.recipients');
+    assert.equal(await p1.locator('#login-form').count(), 0);
+    assert.equal(await p1.locator('[data-act="logout"]').count(), 0);
   });
 
   await check('لوحة التحكم: البطاقات والإجماليات المؤكدة فقط وتنبيه «غير الأربعة»', async () => {
@@ -143,7 +137,7 @@ const weekCard = (page) => page.locator('.pcard').nth(1).locator('.amount');
     await p1.waitForSelector('.alert-banner');
     const aishaCard = p1.locator('.rcard[data-key="aisha"] .total');
     assert.match(await aishaCard.textContent(), /75\.00/); // الحوالة المرفوضة (60) لا تُحتسب
-    assert.match(await dayCard(p1).textContent(), /1,345\.75|1345\.75/); // 75 + 1250.75 + 20 (اليوم) — بدون المرفوضة
+    assert.match(await dayCard(p1).textContent(), /1,375\.75|1375\.75/); // كل ما وصل اليوم: 75 + 1250.75 + 20 + 30 (حوالة غزوى المؤرخة 12-17 وصلت اليوم) — بدون المرفوضة
     await p1.waitForTimeout(800);
     await p1.screenshot({ path: path.join(SHOTS, 'dashboard-desktop.png'), fullPage: true });
   });

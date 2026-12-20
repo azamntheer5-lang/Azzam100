@@ -2,7 +2,7 @@
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, COLLECTOR_URL, BUCKET } from './config.js';
 import { icon } from './icons.js';
 import { esc, maskAccount, CATEGORY_LABELS, STATUS_LABELS, TX_STATUS, REASONS, FIELD_LABELS, sourceLabel, fmtDateTime, fmtDate, timeAgo, amountText, toCsv, NA, UNCLEAR } from './format.js';
-import { RECIPIENT_KEYS, PERIODS, periodTotal, lastResets, formatMinor, isCountable, minorOf, categoryStats } from './totals.js';
+import { RECIPIENT_KEYS, PERIODS, periodTotal, lastResets, formatMinor, isCountable, minorOf, categoryStats } from './totals.js?v=4.2';
 import { openModal, confirmDialog, toast, copyText, beep, closeTopModal } from './ui.js';
 import { bindLongPress, openViewer, closeViewer, isViewerOpen, renderPdfThumb } from './preview.js';
 
@@ -20,7 +20,7 @@ const S = {
   recipients: [],
   accounts: [],
   resets: [],
-  settings: { timezone: 'Asia/Riyadh', week_start: 0, late_receipt_policy: 'transaction_date', vision_enabled: false },
+  settings: { timezone: 'Asia/Riyadh', week_start: 0, late_receipt_policy: 'received_date', vision_enabled: false },
   system: {},
   realtime: 'connecting',
   lastSync: null,
@@ -39,7 +39,7 @@ function tz() {
   return S.settings.timezone || 'Asia/Riyadh';
 }
 function totalsOpts() {
-  return { now: new Date(), timeZone: tz(), weekStart: Number(S.settings.week_start ?? 0), resets: lastResets(S.resets), policy: S.settings.late_receipt_policy || 'transaction_date' };
+  return { now: new Date(), timeZone: tz(), weekStart: Number(S.settings.week_start ?? 0), resets: lastResets(S.resets), policy: S.settings.late_receipt_policy || 'received_date' };
 }
 function recipientLabel(key) {
   const r = S.recipients.find((x) => x.key === key);
@@ -79,14 +79,18 @@ async function loadAll() {
     q(sb.from('recipients').select('*').order('sort_order'), 'recipients'),
     q(sb.from('recipient_accounts').select('*').order('created_at'), 'recipient_accounts'),
     q(sb.from('period_resets').select('*').order('reset_at', { ascending: false }).limit(500), 'period_resets'),
-    q(sb.from('app_settings').select('key,value'), 'app_settings'),
+    q(sb.from('app_settings').select('key,value,updated_by'), 'app_settings'),
     q(sb.from('system_status').select('*'), 'system_status'),
   ]);
   S.receipts = receipts;
   S.recipients = recipients;
   S.accounts = accounts;
   S.resets = resets;
-  for (const r of settings) S.settings[r.key] = r.value;
+  for (const r of settings) {
+    // القيمة التي زرعها الترحيل (بلا updated_by) ليست اختيارًا من المالك: نبقي الافتراضي (وقت الوصول)
+    if (r.key === 'late_receipt_policy' && !r.updated_by) continue;
+    S.settings[r.key] = r.value;
+  }
   for (const r of system) S.system[r.id] = { ...r.data, updated_at: r.updated_at };
   S.lastSync = new Date().toISOString();
 }
@@ -241,7 +245,6 @@ function headerHtml() {
         <button class="icon-btn" data-act="refresh" aria-label="تحديث" title="تحديث">${icon('refresh-cw')}</button>
         <button class="icon-btn" data-act="theme" aria-label="الوضع الليلي" title="الوضع الليلي">${icon(document.documentElement.dataset.theme === 'dark' ? 'sun' : 'moon')}</button>
         <button class="icon-btn" data-act="settings" aria-label="الإعدادات" title="الإعدادات">${icon('settings')}${wa.status && wa.status !== 'connected' ? '<span class="dot"></span>' : ''}</button>
-        <button class="icon-btn" data-act="logout" aria-label="تسجيل الخروج" title="تسجيل الخروج">${icon('log-out')}</button>
       </div>
     </div>
     <div class="status-row">${chip(waCls, waTxt, wa.target_group_name ? `المجموعة: ${wa.target_group_name}` : '')}${chip(colCls, colTxt)}${chip(rtCls, rtTxt)}</div>
@@ -1008,7 +1011,7 @@ const SETTINGS_TABS = {
     body.innerHTML = `<div class="grid2">
       <div class="field"><label>المنطقة الزمنية</label><select id="s-tz">${zones.map((z) => `<option ${z === tz() ? 'selected' : ''}>${z}</option>`).join('')}</select></div>
       <div class="field"><label>بداية الأسبوع</label><select id="s-ws">${days.map((d, i) => `<option value="${i}" ${Number(S.settings.week_start) === i ? 'selected' : ''}>${d}</option>`).join('')}</select></div>
-      <div class="field"><label>سياسة الإيصالات المتأخرة</label><select id="s-late"><option value="transaction_date" ${S.settings.late_receipt_policy !== 'received_date' ? 'selected' : ''}>حسب تاريخ الحوالة الفعلي</option><option value="received_date" ${S.settings.late_receipt_policy === 'received_date' ? 'selected' : ''}>حسب وقت وصول الإيصال</option></select></div>
+      <div class="field"><label>سياسة الإيصالات المتأخرة</label><select id="s-late"><option value="received_date" ${S.settings.late_receipt_policy !== 'transaction_date' ? 'selected' : ''}>حسب وقت وصول الإيصال (الافتراضي)</option><option value="transaction_date" ${S.settings.late_receipt_policy === 'transaction_date' ? 'selected' : ''}>حسب تاريخ الحوالة المكتوب في الإيصال</option></select></div>
     </div>
     <div class="box muted" style="font-size:13px">حسب تاريخ الحوالة: إيصال حوالة الأمس الذي يصل اليوم يُحتسب في إجمالي الأمس (وفي الأسبوع والشهر إن كان ضمنهما) ولا يُضاف إلى «اليوم». وفي كل الحالات: الإيصال الذي وصل قبل آخر تصفير لا يعود للعداد بعده.</div>
     <div style="display:flex;justify-content:flex-end"><button class="btn btn-primary" id="s-save">${icon('check', 16)} حفظ</button></div>`;
@@ -1167,9 +1170,7 @@ app.addEventListener('click', async (e) => {
     applyTheme();
     render();
   } else if (act === 'settings') settingsDialog();
-  else if (act === 'logout') {
-    if (await confirmDialog('تسجيل الخروج من هذا الجهاز؟', { okText: 'خروج' })) await sb.auth.signOut();
-  } else if (act === 'move') moveReceipt(id, b.dataset.to);
+  else if (act === 'move') moveReceipt(id, b.dataset.to);
   else if (act === 'ack') updateReceipt(id, { acknowledged_at: new Date().toISOString() }, { quiet: true });
   else if (act === 'ack-all') {
     const ids = filtered().filter((r) => !r.acknowledged_at).map((r) => r.id);
@@ -1221,27 +1222,7 @@ setInterval(() => {
   if (el && S.lastSync) el.textContent = timeAgo(S.lastSync);
 }, 30000);
 
-// ===== الدخول =====
-function renderLogin(message = '') {
-  closeViewer();
-  app.innerHTML = `<div class="login"><form class="login-card" id="login-form" autocomplete="on">
-    <div class="brand"><div class="brand-mark">${icon('wallet', 20)}</div><h1>إدارة الحوالات</h1></div>
-    <p class="muted" style="margin:0">سجّل الدخول بحساب المشرف. التسجيل الذاتي مغلق.</p>
-    <div class="field"><label for="email">البريد الإلكتروني</label><input id="email" type="email" required autocomplete="username" inputmode="email"></div>
-    <div class="field"><label for="password">كلمة المرور</label><input id="password" type="password" required autocomplete="current-password"></div>
-    <div class="error" id="login-error">${esc(message)}</div>
-    <button class="btn btn-primary" type="submit">${icon('lock', 16)} دخول</button>
-  </form></div>`;
-  document.getElementById('login-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const btn = e.target.querySelector('button[type=submit]');
-    btn.disabled = true;
-    const { error } = await sb.auth.signInWithPassword({ email: e.target.email.value.trim(), password: e.target.password.value });
-    btn.disabled = false;
-    if (error) document.getElementById('login-error').textContent = error.message === 'Invalid login credentials' ? 'بيانات الدخول غير صحيحة' : error.message;
-  });
-}
-
+// ===== التشغيل (دخول مباشر بلا شاشة تسجيل — بطلب المالك) =====
 async function startApp(session) {
   S.session = session;
   app.innerHTML = `<div class="login"><div class="muted">${icon('loader-circle', 22, 'spin')} جارٍ تحميل البيانات…</div></div>`;

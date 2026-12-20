@@ -41,7 +41,7 @@ const SETTINGS_DEFAULTS = {
   timezone: config.defaultTimezone,
   week_start: 0,
   vision_enabled: false,
-  late_receipt_policy: 'transaction_date',
+  late_receipt_policy: 'received_date',
   alerts: { sound: false, browser: false },
   classification: {},
 };

@@ -68,16 +68,16 @@ export function isCountable(r) {
 }
 
 // تاريخ احتساب الإيصال حسب سياسة الإيصالات المتأخرة
-export function effectiveTime(r, policy = 'transaction_date') {
+export function effectiveTime(r, policy = 'received_date') {
   const tx = r.transaction_at || (r.transaction_date ? `${r.transaction_date}T12:00:00Z` : null);
   if (policy === 'received_date') return new Date(r.received_at || r.created_at);
   return new Date(tx || r.received_at || r.created_at);
 }
 
 // إجمالي مستلم واحد لفترة واحدة
-// - الفترة تُحدد بتاريخ الحوالة الفعلي (أو تاريخ الاستلام حسب السياسة)
+// - الفترة تُحدد افتراضيًا بوقت وصول الإيصال (أو بتاريخ الحوالة الفعلي حسب السياسة)
 // - التصفير يُطبق على وقت وصول الإيصال: ما وصل قبل التصفير لا يُحتسب بعده
-export function periodTotal(receipts, key, period, { now = new Date(), timeZone = 'Asia/Riyadh', weekStart = 0, resets = {}, policy = 'transaction_date', currency = 'SAR' } = {}) {
+export function periodTotal(receipts, key, period, { now = new Date(), timeZone = 'Asia/Riyadh', weekStart = 0, resets = {}, policy = 'received_date', currency = 'SAR' } = {}) {
   const start = periodStart(now, period, { timeZone, weekStart });
   const reset = resets[`${key}:${period}`];
   const resetAt = reset ? new Date(reset.reset_at) : null;

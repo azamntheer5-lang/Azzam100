@@ -120,7 +120,7 @@
         for (const r of this.match()) {
           const old = { ...r };
           let p = { ...this.patch };
-          if (t === 'period_resets' && p.undone_at) p = { undone_at: now, undone_by: session.user.email }; // وقت الخادم
+          if (t === 'period_resets' && p.undone_at) p = { undone_at: now, undone_by: session ? session.user.email : null }; // وقت الخادم
           Object.assign(r, p, t === 'receipts' ? { updated_at: now } : {});
           if (t === 'receipts' && p.deleted_at) r.deleted_at = now;
           out.push(r);
@@ -134,7 +134,7 @@
           if (t === 'period_resets') {
             r.id = ++idSeq;
             r.reset_at = now; // المحفز في القاعدة يفرض وقت الخادم
-            r.created_by = session.user.email;
+            r.created_by = session ? session.user.email : null;
             r.undone_at = null;
           }
           if (!r[pk(t)]) r[pk(t)] = `gen-${++idSeq}`;
