@@ -1,0 +1,1275 @@
+// لوحة «إدارة الحوالات» — v4
+import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, COLLECTOR_URL, BUCKET } from './config.js';
+import { icon } from './icons.js';
+import { esc, maskAccount, CATEGORY_LABELS, STATUS_LABELS, TX_STATUS, REASONS, FIELD_LABELS, sourceLabel, fmtDateTime, fmtDate, timeAgo, amountText, toCsv, NA, UNCLEAR } from './format.js';
+import { RECIPIENT_KEYS, PERIODS, periodTotal, lastResets, formatMinor, isCountable, minorOf, categoryStats } from './totals.js';
+import { openModal, confirmDialog, toast, copyText, beep, closeTopModal } from './ui.js';
+import { bindLongPress, openViewer, closeViewer, isViewerOpen, renderPdfThumb } from './preview.js';
+
+// ===== الاتصال بالخلفية =====
+const TEST = window.__TEST_BACKEND__ || null; // يُحقن فقط في اختبارات Playwright
+const sb = TEST ? TEST.client : window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, { auth: { persistSession: true, autoRefreshToken: true } });
+const collectorUrl = TEST ? TEST.collectorUrl : COLLECTOR_URL;
+
+const LIST_COLUMNS =
+  'id,message_id,receipt_type,status,legacy,sender_name,recipient_name,recipient_name_raw,recipient_category,classification_reason,needs_review,review_reasons,suggested_categories,amount,amount_minor,currency_code,fees,balance,transaction_date,transaction_time,transaction_at,received_at,created_at,sender_bank,recipient_bank,recipient_account,recipient_iban,recipient_account_last4,sender_account_last4,reference_number,transaction_type,transaction_status,field_confidence,field_sources,manual_fields,excluded_from_totals,deleted_at,duplicate_of,duplicate_reason,file_path,mime_type,page_count,proposed_at,acknowledged_at,raw_text,extraction_method,quality_score,updated_at';
+
+const S = {
+  session: null,
+  receipts: [],
+  recipients: [],
+  accounts: [],
+  resets: [],
+  settings: { timezone: 'Asia/Riyadh', week_start: 0, late_receipt_policy: 'transaction_date', vision_enabled: false },
+  system: {},
+  realtime: 'connecting',
+  lastSync: null,
+  selected: null, // ghazwa | farah | aisha | nawaf | other | review | null (الكل)
+  filters: { q: '', from: '', to: '', bank: '', type: '', status: '', sort: 'received_desc', showFilters: false },
+  limit: 30,
+  prefs: JSON.parse(localStorage.getItem('prefs.v4') || '{}'),
+};
+const signed = new Map(); // path -> { url, exp }
+const notified = new Set(JSON.parse(localStorage.getItem('notified.v4') || '[]'));
+
+function savePrefs() {
+  localStorage.setItem('prefs.v4', JSON.stringify(S.prefs));
+}
+function tz() {
+  return S.settings.timezone || 'Asia/Riyadh';
+}
+function totalsOpts() {
+  return { now: new Date(), timeZone: tz(), weekStart: Number(S.settings.week_start ?? 0), resets: lastResets(S.resets), policy: S.settings.late_receipt_policy || 'transaction_date' };
+}
+function recipientLabel(key) {
+  const r = S.recipients.find((x) => x.key === key);
+  return (r && r.display_name) || CATEGORY_LABELS[key] || key || UNCLEAR;
+}
+
+// ===== الثيم =====
+function applyTheme() {
+  const t = S.prefs.theme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  document.documentElement.dataset.theme = t;
+}
+applyTheme();
+
+// ===== واجهة الخادم (Render) =====
+async function api(path, body) {
+  const token = S.session && S.session.access_token;
+  const res = await fetch(`${collectorUrl}${path}`, {
+    method: body ? 'POST' : 'GET',
+    headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+  return json;
+}
+
+// ===== تحميل البيانات =====
+async function q(promise, what) {
+  const { data, error } = await promise;
+  if (error) throw new Error(`${what}: ${error.message}`);
+  return data;
+}
+
+async function loadAll() {
+  const [receipts, recipients, accounts, resets, settings, system] = await Promise.all([
+    q(sb.from('receipts').select(LIST_COLUMNS).order('received_at', { ascending: false }).limit(2000), 'receipts'),
+    q(sb.from('recipients').select('*').order('sort_order'), 'recipients'),
+    q(sb.from('recipient_accounts').select('*').order('created_at'), 'recipient_accounts'),
+    q(sb.from('period_resets').select('*').order('reset_at', { ascending: false }).limit(500), 'period_resets'),
+    q(sb.from('app_settings').select('key,value'), 'app_settings'),
+    q(sb.from('system_status').select('*'), 'system_status'),
+  ]);
+  S.receipts = receipts;
+  S.recipients = recipients;
+  S.accounts = accounts;
+  S.resets = resets;
+  for (const r of settings) S.settings[r.key] = r.value;
+  for (const r of system) S.system[r.id] = { ...r.data, updated_at: r.updated_at };
+  S.lastSync = new Date().toISOString();
+}
+
+async function refreshReceipt(id) {
+  const { data } = await sb.from('receipts').select(LIST_COLUMNS).eq('id', id).maybeSingle();
+  const i = S.receipts.findIndex((r) => r.id === id);
+  if (data) {
+    if (i >= 0) S.receipts[i] = data;
+    else S.receipts.unshift(data);
+  } else if (i >= 0) S.receipts.splice(i, 1);
+}
+
+let channel = null;
+let renderQueued = false;
+function scheduleRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    render();
+  });
+}
+
+function subscribe() {
+  if (channel) sb.removeChannel(channel);
+  channel = sb
+    .channel('dashboard-v4')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'receipts' }, async (p) => {
+      const id = (p.new && p.new.id) || (p.old && p.old.id);
+      if (id) await refreshReceipt(id);
+      S.lastSync = new Date().toISOString();
+      if (p.eventType !== 'DELETE') maybeAlert(S.receipts.find((r) => r.id === id));
+      scheduleRender();
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'period_resets' }, async () => {
+      S.resets = await q(sb.from('period_resets').select('*').order('reset_at', { ascending: false }).limit(500), 'resets');
+      S.lastSync = new Date().toISOString();
+      scheduleRender();
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'recipients' }, async () => {
+      S.recipients = await q(sb.from('recipients').select('*').order('sort_order'), 'recipients');
+      scheduleRender();
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'recipient_accounts' }, async () => {
+      S.accounts = await q(sb.from('recipient_accounts').select('*').order('created_at'), 'accounts');
+      scheduleRender();
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings' }, (p) => {
+      if (p.new && p.new.key) S.settings[p.new.key] = p.new.value;
+      scheduleRender();
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'system_status' }, (p) => {
+      if (p.new && p.new.id) S.system[p.new.id] = { ...p.new.data, updated_at: p.new.updated_at };
+      scheduleRender();
+    })
+    .subscribe((status) => {
+      S.realtime = status === 'SUBSCRIBED' ? 'live' : status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED' ? 'down' : 'connecting';
+      if (status === 'SUBSCRIBED') loadAll().then(scheduleRender).catch(() => {}); // مزامنة ما فات أثناء الانقطاع
+      scheduleRender();
+    });
+}
+
+// ===== التنبيهات =====
+function maybeAlert(r) {
+  if (!r || r.acknowledged_at || notified.has(r.id)) return;
+  const isOther = r.status === 'other_recipient';
+  const isReview = r.status === 'needs_review';
+  if (!isOther && !isReview) return;
+  notified.add(r.id);
+  localStorage.setItem('notified.v4', JSON.stringify([...notified].slice(-500)));
+  if (S.prefs.sound) beep();
+  if (S.prefs.browserNotify && 'Notification' in window && Notification.permission === 'granted' && document.hidden) {
+    new Notification(isOther ? 'إيصال لمستلم آخر' : 'إيصال بحاجة للمراجعة', { body: `${amountText(r.amount, r.currency_code) || UNCLEAR} — ${r.recipient_name_raw || r.recipient_name || UNCLEAR}`, tag: r.id });
+  }
+}
+
+function updateTitleBadge(stats) {
+  const n = stats.other.new + stats.review.new;
+  document.title = n ? `(${n}) إدارة الحوالات` : 'إدارة الحوالات';
+}
+
+// ===== الفلترة =====
+function inSelected(r) {
+  const s = S.selected;
+  if (S.filters.status === 'deleted') return Boolean(r.deleted_at);
+  if (r.deleted_at) return false;
+  if (!s) return true;
+  if (s === 'review') return ['needs_review', 'failed', 'processing'].includes(r.status) || Boolean(r.proposed_at);
+  if (s === 'other') return r.status === 'other_recipient' || (r.recipient_category === 'other' && r.status !== 'needs_review');
+  return r.recipient_category === s && !['needs_review', 'failed', 'processing', 'other_recipient'].includes(r.status);
+}
+
+function filtered() {
+  const f = S.filters;
+  const needle = f.q.trim().toLowerCase().replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+  let rows = S.receipts.filter(inSelected);
+  if (needle) {
+    rows = rows.filter((r) =>
+      [r.sender_name, r.recipient_name, r.recipient_name_raw, r.reference_number, r.amount, r.sender_bank, r.recipient_bank, r.recipient_account_last4, r.raw_text && r.raw_text.slice(0, 300)]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(needle))
+    );
+  }
+  if (f.from) rows = rows.filter((r) => (r.transaction_date || (r.received_at || '').slice(0, 10)) >= f.from);
+  if (f.to) rows = rows.filter((r) => (r.transaction_date || (r.received_at || '').slice(0, 10)) <= f.to);
+  if (f.bank) rows = rows.filter((r) => r.sender_bank === f.bank || r.recipient_bank === f.bank);
+  if (f.type) rows = rows.filter((r) => r.receipt_type === f.type);
+  if (f.status && f.status !== 'deleted') rows = rows.filter((r) => r.status === f.status);
+  const by = {
+    received_desc: (a, b) => new Date(b.received_at || b.created_at) - new Date(a.received_at || a.created_at),
+    received_asc: (a, b) => new Date(a.received_at || a.created_at) - new Date(b.received_at || b.created_at),
+    tx_desc: (a, b) => new Date(b.transaction_at || 0) - new Date(a.transaction_at || 0),
+    amount_desc: (a, b) => (minorOf(b) || 0) - (minorOf(a) || 0),
+    amount_asc: (a, b) => (minorOf(a) || 0) - (minorOf(b) || 0),
+  }[f.sort];
+  return rows.sort(by);
+}
+
+// ===== الروابط الموقعة للأصل الخاص =====
+async function signedUrlFor(path, { download = false } = {}) {
+  if (!path) return null;
+  const c = signed.get(path);
+  if (!download && c && c.exp > Date.now() + 30000) return c.url;
+  const { data, error } = await sb.storage.from(BUCKET).createSignedUrl(path, 600, download ? { download: true } : undefined);
+  if (error) throw new Error(error.message);
+  if (!download) signed.set(path, { url: data.signedUrl, exp: Date.now() + 600000 });
+  return data.signedUrl;
+}
+
+// ===== الرسم =====
+const app = document.getElementById('app');
+
+function chip(cls, text, title = '') {
+  return `<span class="chip ${cls}" title="${esc(title)}"><span class="led"></span>${esc(text)}</span>`;
+}
+
+function headerHtml() {
+  const wa = S.system.whatsapp || {};
+  const col = S.system.collector || {};
+  const waTxt = { connected: 'واتساب متصل', waiting_qr: 'بانتظار الربط', connecting: 'جارٍ الاتصال', disconnected: 'واتساب منقطع', logged_out: 'خرج من واتساب', replaced: 'جلسة أخرى نشطة', stopped: 'واتساب متوقف' }[wa.status] || 'واتساب غير معروف';
+  const waCls = wa.status === 'connected' ? 'ok' : ['waiting_qr', 'connecting', 'replaced'].includes(wa.status) ? 'warn' : 'bad';
+  const colAge = col.at ? (Date.now() - new Date(col.at).getTime()) / 1000 : Infinity;
+  const colCls = colAge < 180 ? 'ok' : colAge < 900 ? 'warn' : 'bad';
+  const colTxt = colAge < 180 ? 'الخادم يعمل' : col.at ? `آخر نبضة ${timeAgo(col.at)}` : 'الخادم غير معروف';
+  const rtCls = S.realtime === 'live' ? 'ok' : S.realtime === 'down' ? 'bad' : 'warn';
+  const rtTxt = S.realtime === 'live' ? 'مزامنة فورية' : S.realtime === 'down' ? 'المزامنة متوقفة' : 'جارٍ المزامنة';
+  return `<header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand"><div class="brand-mark">${icon('wallet', 20)}</div><div style="min-width:0"><h1>إدارة الحوالات</h1><div class="sub">آخر تحديث: <span class="num" id="last-sync">${esc(S.lastSync ? timeAgo(S.lastSync) : '—')}</span></div></div></div>
+      <div class="top-actions">
+        <button class="icon-btn" data-act="refresh" aria-label="تحديث" title="تحديث">${icon('refresh-cw')}</button>
+        <button class="icon-btn" data-act="theme" aria-label="الوضع الليلي" title="الوضع الليلي">${icon(document.documentElement.dataset.theme === 'dark' ? 'sun' : 'moon')}</button>
+        <button class="icon-btn" data-act="settings" aria-label="الإعدادات" title="الإعدادات">${icon('settings')}${wa.status && wa.status !== 'connected' ? '<span class="dot"></span>' : ''}</button>
+        <button class="icon-btn" data-act="logout" aria-label="تسجيل الخروج" title="تسجيل الخروج">${icon('log-out')}</button>
+      </div>
+    </div>
+    <div class="status-row">${chip(waCls, waTxt, wa.target_group_name ? `المجموعة: ${wa.target_group_name}` : '')}${chip(colCls, colTxt)}${chip(rtCls, rtTxt)}</div>
+  </header>`;
+}
+
+function bannerHtml(stats) {
+  const others = S.receipts.filter((r) => !r.deleted_at && r.status === 'other_recipient' && !r.acknowledged_at);
+  if (!others.length) return '';
+  const r = others[0];
+  return `<section class="alert-banner" role="alert">
+    ${icon('triangle-alert', 20)}
+    <div class="grow">
+      <b>${others.length === 1 ? 'وصل إيصال لمستلم ليس من الأربعة' : `وصلت ${others.length} إيصالات لمستلمين ليسوا من الأربعة`}</b>
+      <div class="muted">${esc(amountText(r.amount, r.currency_code) || UNCLEAR)} — ${esc(r.recipient_name_raw || r.recipient_name || UNCLEAR)}${r.recipient_account_last4 ? ` — حساب ••${esc(r.recipient_account_last4)}` : ''}</div>
+      <div class="actions">
+        ${RECIPIENT_KEYS.map((k) => `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="${k}">نقل إلى ${esc(recipientLabel(k))}</button>`).join('')}
+        <button class="btn btn-sm btn-ghost" data-act="ack" data-id="${r.id}">${icon('check', 14)} تأكيد أنه لغيرهم</button>
+        ${others.length > 1 ? `<button class="btn btn-sm btn-ghost" data-act="select" data-key="other">عرض الكل</button>` : ''}
+      </div>
+    </div>
+  </section>`;
+}
+
+function recipientCardsHtml(stats) {
+  const cards = RECIPIENT_KEYS.map((k) => {
+    const st = stats[k];
+    return `<button class="rcard" data-act="select" data-key="${k}" aria-pressed="${S.selected === k}">
+      ${st.new ? `<span class="badge-new num">${st.new}</span>` : ''}
+      <div class="name">${icon('user', 16)}${esc(recipientLabel(k))}</div>
+      <div class="total num">${esc(formatMinor(st.month_minor))}</div>
+      <div class="meta">هذا الشهر · ${st.month_count} إيصال · الكل ${st.count}</div>
+    </button>`;
+  });
+  cards.push(`<button class="rcard other" data-act="select" data-key="other" aria-pressed="${S.selected === 'other'}">
+      ${stats.other.new ? `<span class="badge-new num">${stats.other.new}</span>` : ''}
+      <div class="name">${icon('users', 16)}غير الأربعة</div>
+      <div class="total num">${esc(formatMinor(stats.other.minor))}</div>
+      <div class="meta">${stats.other.count} إيصال · غير محتسب</div></button>`);
+  cards.push(`<button class="rcard review" data-act="select" data-key="review" aria-pressed="${S.selected === 'review'}">
+      ${stats.review.new ? `<span class="badge-new num">${stats.review.new}</span>` : ''}
+      <div class="name">${icon('circle-alert', 16)}بحاجة للمراجعة</div>
+      <div class="total num">${stats.review.count}</div>
+      <div class="meta">غير محتسب حتى التأكيد</div></button>`);
+  return `<section><div class="section-title"><span>المستلمون</span>${S.selected ? `<button class="btn btn-sm btn-ghost" data-act="select" data-key="">عرض الكل</button>` : ''}</div><div class="recipients">${cards.join('')}</div></section>`;
+}
+
+const PERIOD_LABEL = { day: 'اليوم', week: 'الأسبوع', month: 'الشهر' };
+
+function periodCardsHtml() {
+  const key = RECIPIENT_KEYS.includes(S.selected) ? S.selected : null;
+  if (S.selected && !key) return '';
+  const opts = totalsOpts();
+  const cards = PERIODS.map((p) => {
+    let minor = 0;
+    let count = 0;
+    let start = null;
+    let resetAt = null;
+    let others = {};
+    for (const k of key ? [key] : RECIPIENT_KEYS) {
+      const t = periodTotal(S.receipts, k, p, opts);
+      minor += t.minor;
+      count += t.count;
+      start = t.start;
+      if (key) resetAt = t.resetAt;
+      for (const [c, v] of Object.entries(t.otherCurrencies)) others[c] = (others[c] || 0) + v;
+    }
+    const otherTxt = Object.entries(others).map(([c, v]) => formatMinor(v, c)).join(' + ');
+    return `<div class="pcard">
+      <div class="label">${icon(p === 'day' ? 'clock' : 'calendar', 15)}${PERIOD_LABEL[p]}</div>
+      <div class="amount num" data-copy="${esc(formatMinor(minor))}">${esc(formatMinor(minor))}</div>
+      <div class="small">${count} إيصال${otherTxt ? ` · عملات أخرى: ${esc(otherTxt)}` : ''}</div>
+      <div class="small">بداية الفترة: ${esc(fmtDate(start, tz()))}</div>
+      ${key ? `<div class="small">آخر تصفير: ${resetAt ? esc(fmtDateTime(resetAt.toISOString(), tz())) : 'لا يوجد'}</div>
+      <div class="row"><button class="btn btn-sm" data-act="reset" data-key="${key}" data-period="${p}">${icon('rotate-ccw', 14)} تصفير</button>${resetAt ? `<button class="btn btn-sm btn-ghost" data-act="undo-reset" data-key="${key}" data-period="${p}">${icon('undo-2', 14)} تراجع</button>` : ''}</div>` : ''}
+    </div>`;
+  });
+  return `<section><div class="section-title"><span>${key ? `إجماليات ${esc(recipientLabel(key))}` : 'إجماليات الأربعة'} <span class="muted" style="font-weight:500">(المؤكدة فقط)</span></span></div><div class="periods">${cards.join('')}</div></section>`;
+}
+
+function toolbarHtml() {
+  const f = S.filters;
+  const banks = [...new Set(S.receipts.flatMap((r) => [r.sender_bank, r.recipient_bank]).filter(Boolean))].sort();
+  return `<section>
+    <div class="toolbar">
+      <label class="search">${icon('search', 18)}<span class="sr-only">بحث</span><input id="q" type="search" placeholder="بحث بالمرسل أو المبلغ أو المرجع" value="${esc(f.q)}" autocomplete="off"></label>
+      <button class="icon-btn" data-act="toggle-filters" aria-label="الفلاتر" aria-expanded="${f.showFilters}">${icon('sliders-horizontal')}${f.from || f.to || f.bank || f.type || f.status ? '<span class="dot"></span>' : ''}</button>
+      <button class="icon-btn" data-act="export" aria-label="تصدير CSV" title="تصدير CSV">${icon('file-down')}</button>
+    </div>
+    <div class="filters ${f.showFilters ? '' : 'hidden'}">
+      <div class="field"><label for="f-from">من تاريخ</label><input id="f-from" type="date" value="${esc(f.from)}"></div>
+      <div class="field"><label for="f-to">إلى تاريخ</label><input id="f-to" type="date" value="${esc(f.to)}"></div>
+      <div class="field"><label for="f-bank">البنك</label><select id="f-bank"><option value="">الكل</option>${banks.map((b) => `<option ${b === f.bank ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select></div>
+      <div class="field"><label for="f-type">نوع المستند</label><select id="f-type"><option value="">الكل</option><option value="image" ${f.type === 'image' ? 'selected' : ''}>صورة</option><option value="pdf" ${f.type === 'pdf' ? 'selected' : ''}>PDF</option><option value="text" ${f.type === 'text' ? 'selected' : ''}>نص</option></select></div>
+      <div class="field"><label for="f-status">حالة التفريغ</label><select id="f-status"><option value="">الكل</option>${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}" ${f.status === k ? 'selected' : ''}>${v.t}</option>`).join('')}<option value="deleted" ${f.status === 'deleted' ? 'selected' : ''}>المحذوفة</option></select></div>
+      <div class="field"><label for="f-sort">الترتيب</label><select id="f-sort">${[
+        ['received_desc', 'الأحدث وصولًا'],
+        ['received_asc', 'الأقدم وصولًا'],
+        ['tx_desc', 'تاريخ الحوالة'],
+        ['amount_desc', 'المبلغ: الأعلى'],
+        ['amount_asc', 'المبلغ: الأقل'],
+      ].map(([v, t]) => `<option value="${v}" ${f.sort === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+      <div class="field" style="justify-content:flex-end"><button class="btn" data-act="clear-filters">${icon('x', 16)} مسح الفلاتر</button></div>
+    </div>
+  </section>`;
+}
+
+function conf(r, f) {
+  const c = r.field_confidence && r.field_confidence[f];
+  return typeof c === 'number' ? c : null;
+}
+function isUncertain(r, f) {
+  if ((r.manual_fields || []).includes(f)) return false;
+  const c = conf(r, f);
+  return c != null && c < 0.75;
+}
+
+function kvRow(r, label, field, value, { mask = false } = {}) {
+  if (value == null || value === '') return `<dt>${esc(label)}</dt><dd class="na">${NA}</dd>`;
+  const shown = mask ? maskAccount(value) : value;
+  const unc = isUncertain(r, field);
+  return `<dt>${esc(label)}</dt><dd class="${unc ? 'uncertain' : ''}" data-copy="${esc(value)}" title="${unc ? 'قراءة غير مؤكدة — اضغط تعديل للتصحيح' : 'اضغط للنسخ'}">${esc(shown)}</dd>`;
+}
+
+function receiptHtml(r) {
+  const st = STATUS_LABELS[r.status] || { t: r.status, c: '' };
+  const countable = isCountable(r);
+  const amt = amountText(r.amount, r.currency_code);
+  const isOther = r.status === 'other_recipient';
+  const isReview = ['needs_review', 'failed'].includes(r.status);
+  const cls = ['receipt', !r.acknowledged_at && (isOther || isReview) ? 'is-new' : '', isOther ? 'is-other' : '', isReview ? 'is-review' : '', r.deleted_at ? 'is-deleted' : ''].join(' ');
+  const kindIcon = { image: 'image', pdf: 'file-text', text: 'message-square-text' }[r.receipt_type] || 'file-text';
+  const kindTxt = { image: 'صورة', pdf: 'PDF', text: 'نص' }[r.receipt_type] || '';
+  const reasons = (r.review_reasons || []).map((x) => REASONS[x] || x);
+  const when = r.transaction_date ? `${r.transaction_date}${r.transaction_time ? ` ${r.transaction_time}` : ''}` : null;
+  const method = r.extraction_method === 'hybrid' ? 'محلي + رؤية' : r.extraction_method === 'vision' ? 'نموذج رؤية' : r.extraction_method === 'legacy_v3' ? 'النسخة السابقة' : 'محلي';
+  const avgConf = r.field_confidence ? ['amount', 'recipient_name', 'transaction_date'].map((f) => conf(r, f)).filter((x) => x != null) : [];
+  const quality = avgConf.length ? Math.round((avgConf.reduce((a, b) => a + b, 0) / avgConf.length) * 100) : null;
+  return `<article class="${cls}" data-id="${r.id}">
+    <div class="thumb" tabindex="0" role="button" aria-label="معاينة الإيصال (اضغط مطولًا)" data-preview="${r.id}">
+      ${r.receipt_type === 'text' ? `<div class="text-thumb">${esc((r.raw_text || '').slice(0, 220))}</div>` : `<div class="muted">${icon('loader-circle', 18, 'spin')}</div>`}
+      <span class="kind">${icon(kindIcon, 11)}${kindTxt}${r.page_count > 1 ? ` · ${r.page_count} ص` : ''}</span>
+      <span class="hold"></span>
+    </div>
+    <div class="rbody">
+      <div class="rhead">
+        <div style="min-width:0">
+          <div class="ramount num ${!amt ? 'uncounted' : isUncertain(r, 'amount') ? 'uncertain' : countable ? '' : 'uncounted'}" ${amt ? `data-copy="${esc(r.amount)}"` : ''} title="اضغط للنسخ">${esc(amt || UNCLEAR)}</div>
+          <div class="badges">
+            <span class="badge ${st.c}">${esc(st.t)}</span>
+            ${RECIPIENT_KEYS.includes(r.recipient_category) ? `<span class="badge navy">${esc(recipientLabel(r.recipient_category))}</span>` : ''}
+            ${r.transaction_status && r.transaction_status !== 'completed' ? `<span class="badge red">${esc(TX_STATUS[r.transaction_status] || r.transaction_status)}</span>` : ''}
+            ${r.excluded_from_totals ? `<span class="badge">${icon('eye-off', 11)} مستبعد</span>` : ''}
+            ${r.proposed_at ? `<span class="badge orange">${icon('sparkles', 11)} مقترح تحديث</span>` : ''}
+            ${r.legacy ? `<span class="badge">قديم</span>` : ''}
+            ${countable ? '' : r.status === 'auto_classified' || r.status === 'confirmed' ? '<span class="badge">غير محتسب</span>' : ''}
+          </div>
+        </div>
+      </div>
+      <dl class="kv">
+        ${kvRow(r, 'المرسل', 'sender_name', r.sender_name)}
+        ${kvRow(r, 'المستلم', 'recipient_name', r.recipient_name || r.recipient_name_raw)}
+        ${kvRow(r, 'التاريخ', 'transaction_date', when)}
+        ${kvRow(r, 'البنك', 'sender_bank', r.sender_bank)}
+        ${r.recipient_account_last4 ? kvRow(r, 'حساب المستلم', 'recipient_account_last4', `•••• ${r.recipient_account_last4}`) : ''}
+        ${r.reference_number ? kvRow(r, 'المرجع', 'reference_number', r.reference_number) : ''}
+        ${r.fees ? kvRow(r, 'الرسوم', 'fees', amountText(r.fees, r.currency_code)) : ''}
+      </dl>
+      ${reasons.length ? `<div class="reasons">${icon('circle-alert', 13)} ${esc(reasons.join('، '))}</div>` : ''}
+      <div class="muted" style="font-size:11px">وصل ${esc(timeAgo(r.received_at || r.created_at))} · ${esc(method)}${quality != null ? ` · ثقة ${quality}%` : ''}</div>
+      ${isOther || isReview ? `<div class="quick-move">${RECIPIENT_KEYS.map((k) => `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="${k}">${esc(recipientLabel(k))}</button>`).join('')}${isReview ? `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="other">غيرهم</button>` : ''}</div>` : ''}
+      <div class="ractions">
+        <button class="btn btn-sm" data-act="edit" data-id="${r.id}">${icon('pencil', 14)} تعديل</button>
+        <button class="btn btn-sm" data-act="details" data-id="${r.id}">${icon('info', 14)} التفاصيل</button>
+        <button class="btn btn-sm" data-act="more" data-id="${r.id}" aria-label="المزيد">${icon('ellipsis-vertical', 14)}</button>
+      </div>
+    </div>
+  </article>`;
+}
+
+function listHtml(rows) {
+  if (!rows.length) return `<div class="empty">${icon('list', 28)}<div>لا توجد إيصالات هنا</div></div>`;
+  return `<div class="list">${rows.slice(0, S.limit).map(receiptHtml).join('')}</div>${rows.length > S.limit ? `<div class="more"><button class="btn" data-act="more-rows">عرض المزيد (${rows.length - S.limit})</button></div>` : ''}`;
+}
+
+function render() {
+  if (!S.session) return;
+  const stats = categoryStats(S.receipts.map((r) => ({ ...r, proposed_extraction_flag: Boolean(r.proposed_at) })), totalsOpts());
+  updateTitleBadge(stats);
+  const rows = filtered();
+  const qFocused = document.activeElement && document.activeElement.id === 'q';
+  const caret = qFocused ? document.activeElement.selectionStart : null;
+  app.innerHTML = `${headerHtml()}<main>${bannerHtml(stats)}${recipientCardsHtml(stats)}${periodCardsHtml()}${toolbarHtml()}<section><div class="section-title"><span>${S.selected ? esc(CATEGORY_LABELS[S.selected] || recipientLabel(S.selected)) : 'كل الإيصالات'} <span class="muted num">(${rows.length})</span></span>${S.selected && (stats[S.selected] || {}).new ? `<button class="btn btn-sm btn-ghost" data-act="ack-all">${icon('check', 14)} تعليم الكل كمقروء</button>` : ''}</div>${listHtml(rows)}</section></main>`;
+  if (qFocused) {
+    const inp = document.getElementById('q');
+    inp.focus();
+    inp.setSelectionRange(caret, caret);
+  }
+  hydrateThumbs();
+}
+
+// الصور المصغرة تُحمّل عند ظهورها فقط
+let thumbObserver = null;
+function hydrateThumbs() {
+  if (thumbObserver) thumbObserver.disconnect();
+  thumbObserver = new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        thumbObserver.unobserve(e.target);
+        loadThumb(e.target);
+      }
+    },
+    { rootMargin: '200px' }
+  );
+  document.querySelectorAll('.thumb[data-preview]').forEach((el) => {
+    const r = S.receipts.find((x) => x.id === el.dataset.preview);
+    bindLongPress(el, (ev) => preview(r, ev));
+    if (r && r.receipt_type !== 'text') thumbObserver.observe(el);
+  });
+}
+
+async function loadThumb(el) {
+  const r = S.receipts.find((x) => x.id === el.dataset.preview);
+  if (!r || !r.file_path) {
+    el.querySelector('.muted') && (el.querySelector('.muted').innerHTML = icon('circle-help', 18));
+    return;
+  }
+  try {
+    const url = await signedUrlFor(r.file_path);
+    const holder = el.querySelector('.muted');
+    if (r.receipt_type === 'pdf') {
+      const c = document.createElement('canvas');
+      await renderPdfThumb(url, c, el.clientWidth || 120);
+      holder ? holder.replaceWith(c) : el.prepend(c);
+    } else {
+      const img = new Image();
+      img.alt = '';
+      img.decoding = 'async';
+      img.draggable = false;
+      img.src = url;
+      holder ? holder.replaceWith(img) : el.prepend(img);
+    }
+  } catch {
+    const holder = el.querySelector('.muted');
+    if (holder) holder.innerHTML = icon('circle-x', 18);
+  }
+}
+
+async function preview(r, ev = {}) {
+  if (!r) return;
+  try {
+    if (r.receipt_type === 'text') return openViewer({ kind: 'text', text: r.raw_text, title: 'نص الإيصال' }, { openedByPress: Boolean(ev.pointerId !== undefined) });
+    const url = await signedUrlFor(r.file_path);
+    await openViewer({ kind: r.receipt_type === 'pdf' ? 'pdf' : 'image', url, title: `${amountText(r.amount, r.currency_code) || ''} ${r.sender_name || ''}` }, { openedByPress: ev.pointerId !== undefined });
+  } catch (err) {
+    toast(`تعذر فتح المعاينة: ${err.message}`);
+  }
+}
+
+// ===== الإجراءات =====
+async function updateReceipt(id, patch, { quiet = false } = {}) {
+  const { error } = await sb.from('receipts').update(patch).eq('id', id);
+  if (error) {
+    toast(`تعذر الحفظ: ${error.message}`);
+    throw error;
+  }
+  await refreshReceipt(id);
+  if (!quiet) toast('تم الحفظ');
+  render();
+}
+
+function addManual(r, fields) {
+  return [...new Set([...(r.manual_fields || []), ...fields])];
+}
+
+async function moveReceipt(id, to) {
+  const r = S.receipts.find((x) => x.id === id);
+  if (!r) return;
+  const before = { recipient_category: r.recipient_category, status: r.status, needs_review: r.needs_review, manual_fields: r.manual_fields, acknowledged_at: r.acknowledged_at };
+  const patch = to === 'other'
+    ? { recipient_category: 'other', status: 'other_recipient', needs_review: false, acknowledged_at: new Date().toISOString(), manual_fields: addManual(r, ['recipient_category', 'status']) }
+    : { recipient_category: to, status: 'confirmed', needs_review: false, acknowledged_at: new Date().toISOString(), manual_fields: addManual(r, ['recipient_category', 'status']) };
+  await updateReceipt(id, patch, { quiet: true });
+  toast(to === 'other' ? 'نُقل إلى «غير الأربعة»' : `نُقل إلى ${recipientLabel(to)}`, { action: () => updateReceipt(id, before), actionText: 'تراجع' });
+  if (to !== 'other') offerLearning(S.receipts.find((x) => x.id === id), to);
+}
+
+// التعلم من التصحيح: لا قاعدة جديدة دون تأكيد صريح
+function offerLearning(r, key) {
+  if (!r) return;
+  const known = S.accounts.filter((a) => a.recipient_key === key);
+  const candidates = [];
+  const add = (kind, value, label) => {
+    if (!value) return;
+    const v = String(value).replace(/\s/g, '');
+    if (known.some((a) => a.value.replace(/\s/g, '') === v)) return;
+    if (S.accounts.some((a) => a.value.replace(/\s/g, '') === v && a.recipient_key !== key)) return; // مسجل لمستلم آخر
+    candidates.push({ kind, value: v, label });
+  };
+  add('iban', r.recipient_iban, 'الآيبان');
+  add('account', r.recipient_account, 'رقم الحساب');
+  const name = r.recipient_name_raw || r.recipient_name;
+  const rec = S.recipients.find((x) => x.key === key);
+  const nameKnown = rec && [rec.full_name, ...(rec.full_name_variants || [])].filter(Boolean).some((n) => n === name);
+  if (!candidates.length && (!name || nameKnown || /\*/.test(name || ''))) return;
+  const { el, close } = openModal({
+    title: `تعلّم من هذا التصحيح؟`,
+    body: `<p style="margin:0">هل تريد حفظ هذه البيانات لـ <b>${esc(recipientLabel(key))}</b> حتى تُصنف الإيصالات المشابهة تلقائيًا؟ لن يُحفظ شيء دون موافقتك.</p>
+      ${candidates.map((c, i) => `<label class="switch"><span>${esc(c.label)}: <span class="num">${esc(maskAccount(c.value))}</span></span><input type="checkbox" data-i="${i}"></label>`).join('')}
+      ${name && !nameKnown && !/\*/.test(name) ? `<label class="switch"><span>صيغة الاسم: ${esc(name)}</span><input type="checkbox" data-name></label>` : ''}`,
+    foot: `<button class="btn" data-no>لا، شكرًا</button><button class="btn btn-primary" data-yes>حفظ المحدد</button>`,
+  });
+  el.querySelector('[data-no]').addEventListener('click', close);
+  el.querySelector('[data-yes]').addEventListener('click', async () => {
+    try {
+      for (const cb of el.querySelectorAll('input[data-i]:checked')) {
+        const c = candidates[Number(cb.dataset.i)];
+        const { error } = await sb.from('recipient_accounts').insert({ recipient_key: key, kind: c.kind, value: c.value, last4: c.value.slice(-4), confirmed: true, source: 'learned', created_by: S.session.user.email });
+        if (error) throw error;
+      }
+      const nameCb = el.querySelector('input[data-name]');
+      if (nameCb && nameCb.checked && rec) {
+        const variants = [...new Set([...(rec.full_name_variants || []), name])];
+        const { error } = await sb.from('recipients').update({ full_name_variants: variants, updated_at: new Date().toISOString() }).eq('key', key);
+        if (error) throw error;
+      }
+      toast('تم الحفظ — سيُستخدم في التصنيف القادم');
+      close();
+    } catch (err) {
+      toast(`تعذر الحفظ: ${err.message}`);
+    }
+  });
+}
+
+const EDIT_FIELDS = [
+  ['amount', 'المبلغ', 'text', 'decimal'],
+  ['currency_code', 'العملة', 'select', ['SAR', 'YER', 'USD', 'AED', 'EUR']],
+  ['fees', 'الرسوم', 'text', 'decimal'],
+  ['sender_name', 'المرسل', 'text'],
+  ['recipient_name', 'المستلم', 'text'],
+  ['transaction_date', 'التاريخ', 'date'],
+  ['transaction_time', 'الوقت', 'time'],
+  ['sender_bank', 'بنك المرسل', 'text'],
+  ['recipient_bank', 'بنك المستلم', 'text'],
+  ['recipient_account_last4', 'آخر 4 من حساب المستلم', 'text', 'numeric'],
+  ['reference_number', 'الرقم المرجعي', 'text'],
+  ['transaction_status', 'حالة الحوالة', 'select', ['', 'completed', 'pending', 'rejected', 'cancelled']],
+  ['description', 'الوصف', 'text'],
+];
+
+function editDialog(r) {
+  const fieldHtml = ([f, label, type, extra]) => {
+    const v = r[f] ?? '';
+    const unc = isUncertain(r, f);
+    const c = conf(r, f);
+    let input;
+    if (type === 'select') input = `<select id="e-${f}">${extra.map((o) => `<option value="${o}" ${String(v) === o ? 'selected' : ''}>${o ? esc(TX_STATUS[o] || o) : '—'}</option>`).join('')}</select>`;
+    else input = `<input id="e-${f}" type="${type}" value="${esc(v)}" ${extra ? `inputmode="${extra}"` : ''} autocomplete="off">`;
+    return `<div class="field ${unc ? 'uncertain' : ''}"><label for="e-${f}">${esc(label)}</label>${input}${unc ? `<span class="hint">قراءة غير مؤكدة (${Math.round(c * 100)}%) — راجعها</span>` : ''}</div>`;
+  };
+  const { el, close } = openModal({
+    title: 'تعديل الإيصال',
+    body: `<div class="field"><label for="e-cat">التصنيف</label><select id="e-cat">${[...RECIPIENT_KEYS, 'other'].map((k) => `<option value="${k}" ${r.recipient_category === k ? 'selected' : ''}>${esc(k === 'other' ? 'غير الأربعة' : recipientLabel(k))}</option>`).join('')}<option value="" ${!r.recipient_category ? 'selected' : ''}>غير محدد</option></select></div>
+      <div class="grid2">${EDIT_FIELDS.map(fieldHtml).join('')}</div>
+      <label class="switch"><span>اعتماد الإيصال كمؤكد (يُحتسب في الإجماليات)</span><input type="checkbox" id="e-confirm" ${r.status === 'confirmed' || r.status === 'auto_classified' ? 'checked' : ''}></label>
+      <p class="muted" style="margin:0;font-size:12px">الحقول التي تعدلها تُحمى من الكتابة عليها عند إعادة التفريغ، ويُسجل التعديل في سجل العمليات.</p>`,
+    foot: `<button class="btn" data-no>إلغاء</button><button class="btn btn-primary" data-save>${icon('check', 16)} حفظ</button>`,
+  });
+  el.querySelector('[data-no]').addEventListener('click', close);
+  el.querySelector('[data-save]').addEventListener('click', async () => {
+    const patch = {};
+    const changed = [];
+    for (const [f] of EDIT_FIELDS) {
+      let v = el.querySelector(`#e-${f}`).value.trim();
+      if (f === 'amount' || f === 'fees') {
+        v = v.replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[٫]/g, '.').replace(/[,٬\s]/g, '');
+        if (v && !/^\d+(\.\d{1,2})?$/.test(v)) return toast(`قيمة ${f === 'amount' ? 'المبلغ' : 'الرسوم'} غير صحيحة`);
+      }
+      if (f === 'recipient_account_last4' && v && !/^\d{4}$/.test(v)) return toast('آخر 4 أرقام يجب أن تكون 4 أرقام');
+      const nv = v === '' ? null : v;
+      const ov = r[f] == null || r[f] === '' ? null : String(r[f]);
+      if ((nv ?? null) !== (ov ?? null) && !(f === 'amount' && nv && ov && Number(nv) === Number(ov))) {
+        patch[f] = nv;
+        changed.push(f);
+      }
+    }
+    const cat = el.querySelector('#e-cat').value || null;
+    if (cat !== (r.recipient_category || null)) {
+      patch.recipient_category = cat;
+      changed.push('recipient_category');
+    }
+    const confirmOn = el.querySelector('#e-confirm').checked;
+    if (confirmOn && RECIPIENT_KEYS.includes(cat)) {
+      patch.status = 'confirmed';
+      patch.needs_review = false;
+      changed.push('status');
+    } else if (cat === 'other') {
+      patch.status = 'other_recipient';
+      patch.needs_review = false;
+      changed.push('status');
+    } else if (!confirmOn && ['confirmed', 'auto_classified'].includes(r.status)) {
+      patch.status = 'needs_review';
+      patch.needs_review = true;
+      changed.push('status');
+    }
+    if (patch.transaction_date !== undefined || patch.transaction_time !== undefined) {
+      const d = patch.transaction_date !== undefined ? patch.transaction_date : r.transaction_date;
+      const t = patch.transaction_time !== undefined ? patch.transaction_time : r.transaction_time;
+      patch.transaction_at = d ? new Date(`${d}T${t || '12:00'}:00+03:00`).toISOString() : null;
+    }
+    if (!changed.length) return close();
+    patch.manual_fields = addManual(r, changed);
+    patch.acknowledged_at = new Date().toISOString();
+    try {
+      await updateReceipt(r.id, patch);
+      close();
+      if (patch.recipient_category && RECIPIENT_KEYS.includes(patch.recipient_category)) offerLearning(S.receipts.find((x) => x.id === r.id), patch.recipient_category);
+    } catch {
+      /* رسالة الخطأ ظهرت */
+    }
+  });
+}
+
+async function detailsDialog(id) {
+  const { data: r, error } = await sb.from('receipts').select('*').eq('id', id).maybeSingle();
+  if (error || !r) return toast('تعذر تحميل التفاصيل');
+  const audit = await sb.from('audit_log').select('*').eq('entity', 'receipts').eq('entity_id', id).order('at', { ascending: false }).limit(30);
+  const fields = Object.keys(FIELD_LABELS).filter((f) => f !== 'status');
+  const rows = fields
+    .map((f) => {
+      let v = r[f];
+      if (['sender_account', 'recipient_account', 'sender_iban', 'recipient_iban'].includes(f) && v) v = S.prefs.showFull ? v : maskAccount(v);
+      if (f === 'transaction_status' && v) v = TX_STATUS[v] || v;
+      if (f === 'recipient_category' && v) v = recipientLabel(v);
+      const c = r.field_confidence && r.field_confidence[f];
+      const manual = (r.manual_fields || []).includes(f);
+      return `<tr><th>${esc(FIELD_LABELS[f])}</th><td ${v != null && v !== '' ? `data-copy="${esc(r[f])}" style="cursor:copy"` : ''}>${v == null || v === '' ? `<span class="muted">${NA}</span>` : esc(v)}</td><td class="muted">${manual ? 'يدوي' : esc(sourceLabel(r.field_sources && r.field_sources[f]))}${c != null && !manual ? ` · ${Math.round(c * 100)}%` : ''}</td></tr>`;
+    })
+    .join('');
+  const p = r.proposed_extraction;
+  const proposal = p
+    ? `<div class="box"><b>${icon('sparkles', 15)} مقترح من إعادة التفريغ (${esc(fmtDateTime(p.at, tz()))})</b>
+      ${Object.keys(p.changes || {}).length ? `<table class="table">${Object.entries(p.changes).map(([f, ch]) => `<tr><th>${esc(FIELD_LABELS[f] || f)}${(p.manual_conflicts || []).includes(f) ? ' <span class="badge orange">معدل يدويًا</span>' : ''}</th><td><span class="diff-from">${esc(ch.from ?? '—')}</span> ← <span class="diff-to">${esc(ch.to ?? '—')}</span></td></tr>`).join('')}</table>` : '<div class="muted">لا تغييرات في الحقول.</div>'}
+      ${(p.manual_conflicts || []).length ? `<label class="switch"><span>استبدال الحقول المعدلة يدويًا أيضًا</span><input type="checkbox" id="ov-manual"></label>` : ''}
+      <div class="row" style="display:flex;gap:6px;margin-top:8px"><button class="btn btn-primary btn-sm" data-act2="apply">${icon('check', 14)} تطبيق</button><button class="btn btn-sm" data-act2="discard">تجاهل</button></div></div>`
+    : '';
+  const raw = r.raw_extraction && r.raw_extraction.raw ? [r.raw_extraction.raw.pdf_text, r.raw_extraction.raw.ocr_text, r.raw_extraction.raw.message_text].filter(Boolean).join('\n────────\n') : r.raw_text;
+  const { el } = openModal({
+    title: 'تفاصيل الإيصال',
+    wide: true,
+    body: `${proposal}
+      <div class="badges"><span class="badge ${(STATUS_LABELS[r.status] || {}).c || ''}">${esc((STATUS_LABELS[r.status] || {}).t || r.status)}</span>${r.classification_reason ? `<span class="badge">سبب التصنيف: ${esc(r.classification_reason)}</span>` : ''}${r.duplicate_reason ? `<span class="badge">${esc(r.duplicate_reason)}</span>` : ''}${r.extraction_version ? `<span class="badge">المحرك ${esc(r.extraction_version)}</span>` : ''}</div>
+      ${(r.review_reasons || []).length ? `<div class="reasons">${esc(r.review_reasons.map((x) => REASONS[x] || x).join('، '))}</div>` : ''}
+      <table class="table"><tr><th>الحقل</th><th>القيمة</th><th>المصدر والثقة</th></tr>${rows}</table>
+      <label class="switch"><span>إظهار أرقام الحسابات كاملة</span><input type="checkbox" id="show-full" ${S.prefs.showFull ? 'checked' : ''}></label>
+      <details><summary>النص الخام المستخرج</summary><div class="raw box">${esc(raw || NA)}</div></details>
+      <details><summary>سجل التعديلات (${(audit.data || []).length})</summary>${(audit.data || []).map((a) => `<div class="acct"><span class="grow">${esc(a.action)} — ${esc(Object.keys(a.details || {}).map((k) => FIELD_LABELS[k] || k).join('، '))}</span><span class="muted">${esc(a.actor || '')} · ${esc(fmtDateTime(a.at, tz()))}</span></div>`).join('') || '<div class="muted">لا توجد تعديلات.</div>'}</details>
+      <div class="muted" style="font-size:12px">وصل: ${esc(fmtDateTime(r.received_at || r.created_at, tz()))} · معرف الرسالة مخفي للخصوصية</div>`,
+    foot: `<button class="btn" data-act2="reextract">${icon('refresh-cw', 15)} إعادة التفريغ</button><button class="btn" data-act2="download">${icon('download', 15)} تنزيل الأصل</button><button class="btn btn-primary" data-act2="edit">${icon('pencil', 15)} تعديل</button>`,
+    onMount: (m, close) => {
+      m.addEventListener('click', async (e) => {
+        const c = e.target.closest('[data-copy]');
+        if (c) return copyText(c.dataset.copy);
+        const b = e.target.closest('[data-act2]');
+        if (!b) return;
+        const act = b.dataset.act2;
+        if (act === 'edit') {
+          close();
+          editDialog(S.receipts.find((x) => x.id === id) || r);
+        } else if (act === 'download') downloadOriginal(r);
+        else if (act === 'reextract') reextract(id);
+        else if (act === 'apply' || act === 'discard') {
+          try {
+            if (act === 'apply') {
+              const ov = m.querySelector('#ov-manual');
+              await api('/api/receipts/apply-proposal', { id, override_manual: ov && ov.checked ? p.manual_conflicts : [] });
+              toast('طُبق المقترح');
+            } else {
+              await api('/api/receipts/discard-proposal', { id });
+              toast('تم تجاهل المقترح');
+            }
+            await refreshReceipt(id);
+            render();
+            close();
+          } catch (err) {
+            toast(`تعذر التنفيذ: ${err.message}`);
+          }
+        }
+      });
+    },
+  });
+  el.querySelector('#show-full').addEventListener('change', (e) => {
+    S.prefs.showFull = e.target.checked;
+    savePrefs();
+    closeTopModal();
+    detailsDialog(id);
+  });
+}
+
+async function downloadOriginal(r) {
+  if (!r.file_path) return toast(r.receipt_type === 'text' ? 'إيصال نصي — لا يوجد ملف' : 'الملف الأصلي غير متوفر');
+  try {
+    const url = await signedUrlFor(r.file_path, { download: true });
+    const a = document.createElement('a');
+    a.href = url;
+    a.rel = 'noopener';
+    a.click();
+  } catch (err) {
+    toast(`تعذر التنزيل: ${err.message}`);
+  }
+}
+
+async function reextract(id) {
+  try {
+    await api('/api/receipts/reprocess', { id, mode: 'propose' });
+    toast('أُرسل لإعادة التفريغ — سيظهر «مقترح تحديث» عند الانتهاء');
+  } catch (err) {
+    toast(`تعذر الإرسال للخادم: ${err.message}`);
+  }
+}
+
+function moreMenu(id) {
+  const r = S.receipts.find((x) => x.id === id);
+  if (!r) return;
+  const { el, close } = openModal({
+    title: 'إجراءات',
+    body: `<div style="display:flex;flex-direction:column;gap:8px">
+      <button class="btn" data-m="preview">${icon('eye', 16)} معاينة</button>
+      <div class="box"><div class="muted" style="font-size:12px;margin-bottom:6px">نقل إلى</div><div class="quick-move">${RECIPIENT_KEYS.map((k) => `<button class="btn btn-sm" data-m="move" data-to="${k}">${esc(recipientLabel(k))}</button>`).join('')}<button class="btn btn-sm" data-m="move" data-to="other">غير الأربعة</button></div></div>
+      <button class="btn" data-m="reextract">${icon('refresh-cw', 16)} إعادة التفريغ</button>
+      <button class="btn" data-m="download">${icon('download', 16)} تنزيل الأصل</button>
+      <button class="btn" data-m="exclude">${icon(r.excluded_from_totals ? 'eye' : 'eye-off', 16)} ${r.excluded_from_totals ? 'إرجاعه للإجماليات' : 'استبعاده من الإجماليات'}</button>
+      ${!r.acknowledged_at ? `<button class="btn" data-m="ack">${icon('check', 16)} تعليم كمقروء</button>` : ''}
+      ${r.deleted_at ? `<button class="btn" data-m="restore">${icon('undo-2', 16)} استعادة</button>` : `<button class="btn btn-danger" data-m="delete">${icon('trash-2', 16)} حذف</button>`}
+    </div>`,
+  });
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-m]');
+    if (!b) return;
+    const m = b.dataset.m;
+    close();
+    if (m === 'preview') preview(r);
+    if (m === 'move') moveReceipt(id, b.dataset.to);
+    if (m === 'reextract') reextract(id);
+    if (m === 'download') downloadOriginal(r);
+    if (m === 'exclude') updateReceipt(id, { excluded_from_totals: !r.excluded_from_totals });
+    if (m === 'ack') updateReceipt(id, { acknowledged_at: new Date().toISOString() }, { quiet: true });
+    if (m === 'restore') updateReceipt(id, { deleted_at: null });
+    if (m === 'delete') {
+      if (await confirmDialog('سيُخفى الإيصال ويُستبعد من الإجماليات. يمكن استعادته لاحقًا من فلتر «المحذوفة».', { title: 'حذف الإيصال', okText: 'حذف', danger: true })) {
+        await updateReceipt(id, { deleted_at: new Date().toISOString() }, { quiet: true });
+        toast('حُذف الإيصال', { action: () => updateReceipt(id, { deleted_at: null }), actionText: 'استعادة' });
+      }
+    }
+  });
+}
+
+async function doReset(key, period) {
+  const ok = await confirmDialog(`تصفير عداد «${PERIOD_LABEL[period]}» لـ ${recipientLabel(key)} فقط. لن تُحذف أي إيصالات، ولن تتأثر الفترات أو المستلمون الآخرون.`, { title: 'تأكيد التصفير', okText: 'تصفير' });
+  if (!ok) return;
+  const { error } = await sb.from('period_resets').insert({ recipient_key: key, period });
+  if (error) return toast(`تعذر التصفير: ${error.message}`);
+  S.resets = await q(sb.from('period_resets').select('*').order('reset_at', { ascending: false }).limit(500), 'resets');
+  render();
+  toast('تم التصفير (بوقت الخادم)');
+}
+
+async function undoReset(key, period) {
+  const last = lastResets(S.resets)[`${key}:${period}`];
+  if (!last) return;
+  if (!(await confirmDialog(`التراجع عن آخر تصفير لـ «${PERIOD_LABEL[period]}» (${fmtDateTime(last.reset_at, tz())})؟`, { okText: 'تراجع' }))) return;
+  const { error } = await sb.from('period_resets').update({ undone_at: new Date().toISOString() }).eq('id', last.id);
+  if (error) return toast(`تعذر التراجع: ${error.message}`);
+  S.resets = await q(sb.from('period_resets').select('*').order('reset_at', { ascending: false }).limit(500), 'resets');
+  render();
+}
+
+function exportCsv() {
+  const rows = filtered();
+  const csv = toCsv(rows, [
+    { label: 'تاريخ الحوالة', get: (r) => r.transaction_date },
+    { label: 'الوقت', get: (r) => r.transaction_time },
+    { label: 'المبلغ', get: (r) => r.amount },
+    { label: 'العملة', get: (r) => r.currency_code },
+    { label: 'الرسوم', get: (r) => r.fees },
+    { label: 'المرسل', get: (r) => r.sender_name },
+    { label: 'المستلم', get: (r) => r.recipient_name || r.recipient_name_raw },
+    { label: 'التصنيف', get: (r) => (r.recipient_category ? recipientLabel(r.recipient_category) : '') },
+    { label: 'الحالة', get: (r) => (STATUS_LABELS[r.status] || {}).t || r.status },
+    { label: 'محتسب', get: (r) => (isCountable(r) ? 'نعم' : 'لا') },
+    { label: 'بنك المرسل', get: (r) => r.sender_bank },
+    { label: 'بنك المستلم', get: (r) => r.recipient_bank },
+    { label: 'آخر 4 للمستلم', get: (r) => r.recipient_account_last4 },
+    { label: 'المرجع', get: (r) => r.reference_number },
+    { label: 'نوع المستند', get: (r) => r.receipt_type },
+    { label: 'وقت الوصول', get: (r) => r.received_at || r.created_at },
+  ]);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `receipts-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// ===== الإعدادات =====
+async function settingsDialog(tab = 'recipients') {
+  const tabs = [
+    ['recipients', 'المستلمون'],
+    ['whatsapp', 'واتساب'],
+    ['general', 'عام'],
+    ['alerts', 'التنبيهات'],
+    ['ai', 'الذكاء الاصطناعي'],
+    ['data', 'البيانات'],
+    ['log', 'السجل'],
+  ];
+  const { el, close } = openModal({ title: 'الإعدادات', wide: true, body: `<div class="tabs" role="tablist">${tabs.map(([k, t]) => `<button class="tab" role="tab" data-tab="${k}" aria-selected="${k === tab}">${t}</button>`).join('')}</div><div id="tab-body"></div>` });
+  const body = el.querySelector('#tab-body');
+  const show = async (k) => {
+    el.querySelectorAll('.tab').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === k)));
+    body.innerHTML = `<div class="muted">${icon('loader-circle', 16, 'spin')} جارٍ التحميل…</div>`;
+    try {
+      await SETTINGS_TABS[k](body, { close });
+    } catch (err) {
+      body.innerHTML = `<div class="error">${esc(err.message)}</div>`;
+    }
+  };
+  el.querySelector('.tabs').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-tab]');
+    if (b) show(b.dataset.tab);
+  });
+  show(tab);
+}
+
+const SETTINGS_TABS = {
+  async recipients(body) {
+    const draw = () => {
+      body.innerHTML = S.recipients
+        .map((r) => {
+          const accs = S.accounts.filter((a) => a.recipient_key === r.key);
+          return `<div class="box" data-rkey="${r.key}" style="margin-bottom:10px">
+            <div class="grid2">
+              <div class="field"><label>الاسم المختصر</label><input data-f="display_name" value="${esc(r.display_name)}"></div>
+              <div class="field"><label>الاسم الكامل</label><input data-f="full_name" value="${esc(r.full_name || '')}" placeholder="${NA}"></div>
+              <div class="field"><label>صيغ أخرى للاسم الكامل (افصل بفاصلة)</label><input data-f="full_name_variants" value="${esc((r.full_name_variants || []).join('، '))}"></div>
+              <div class="field"><label>أسماء بديلة (افصل بفاصلة)</label><input data-f="aliases" value="${esc((r.aliases || []).join('، '))}"></div>
+              <div class="field"><label>البنك</label><input data-f="bank" value="${esc(r.bank || '')}"></div>
+              <div class="field"><label>ملاحظات</label><input data-f="notes" value="${esc(r.notes || '')}"></div>
+            </div>
+            <label class="switch"><span>السماح بالتصنيف بالاسم المختصر وحده (غير مستحسن)</span><input type="checkbox" data-f="allow_alias_only" ${r.allow_alias_only ? 'checked' : ''}></label>
+            <div style="margin-top:8px"><b style="font-size:13px">الحسابات</b>
+              ${accs.map((a) => `<div class="acct"><span class="badge ${a.confirmed ? 'green' : 'orange'}">${a.confirmed ? 'مؤكد' : 'مقترح'}</span><span class="grow num" title="${esc(a.value)}">${esc(a.kind === 'iban' ? 'IBAN' : a.kind === 'masked' ? 'مقنع' : 'حساب')} ${esc(S.prefs.showFull ? a.value : maskAccount(a.value))}</span><span class="muted" style="font-size:11px">${esc(a.source)}${a.note ? ` · ${esc(a.note)}` : ''}</span>${a.confirmed ? '' : `<button class="btn btn-sm" data-acc-confirm="${a.id}">تأكيد</button>`}<button class="icon-btn" data-acc-del="${a.id}" aria-label="حذف الحساب">${icon('trash-2', 15)}</button></div>`).join('') || `<div class="muted" style="font-size:13px">لا توجد حسابات مسجلة — التصنيف سيعتمد على الاسم الكامل وسيرسل الحالات غير المؤكدة للمراجعة.</div>`}
+              <div class="grid2" style="margin-top:8px">
+                <div class="field"><label>نوع</label><select data-new="kind"><option value="iban">IBAN</option><option value="account">رقم حساب</option></select></div>
+                <div class="field"><label>الرقم</label><input data-new="value" inputmode="text" autocomplete="off" placeholder="SA… أو رقم الحساب"></div>
+              </div>
+              <button class="btn btn-sm" data-acc-add style="margin-top:6px">${icon('plus', 14)} إضافة حساب</button>
+            </div>
+            <div style="margin-top:10px;display:flex;justify-content:flex-end"><button class="btn btn-primary btn-sm" data-save-r>${icon('check', 14)} حفظ ${esc(r.display_name)}</button></div>
+          </div>`;
+        })
+        .join('');
+    };
+    draw();
+    body.onclick = async (e) => {
+      const box = e.target.closest('[data-rkey]');
+      if (!box) return;
+      const key = box.dataset.rkey;
+      const split = (v) => v.split(/[،,]/).map((s) => s.trim()).filter(Boolean);
+      try {
+        if (e.target.closest('[data-save-r]')) {
+          const g = (f) => box.querySelector(`[data-f="${f}"]`);
+          const patch = {
+            display_name: g('display_name').value.trim() || recipientLabel(key),
+            full_name: g('full_name').value.trim() || null,
+            full_name_variants: split(g('full_name_variants').value),
+            aliases: split(g('aliases').value),
+            bank: g('bank').value.trim() || null,
+            notes: g('notes').value.trim() || null,
+            allow_alias_only: g('allow_alias_only').checked,
+            updated_at: new Date().toISOString(),
+          };
+          const { error } = await sb.from('recipients').update(patch).eq('key', key);
+          if (error) throw error;
+          S.recipients = await q(sb.from('recipients').select('*').order('sort_order'), 'recipients');
+          toast('تم حفظ بيانات المستلم');
+          render();
+        } else if (e.target.closest('[data-acc-add]')) {
+          const kind = box.querySelector('[data-new="kind"]').value;
+          let value = box.querySelector('[data-new="value"]').value.replace(/[\s-]/g, '').toUpperCase();
+          if (kind === 'iban' && !/^SA\d{22}$/.test(value)) return toast('الآيبان السعودي يتكون من SA و22 رقمًا');
+          if (kind === 'account' && !/^\d{8,24}$/.test(value)) return toast('رقم الحساب يجب أن يكون من 8 إلى 24 رقمًا');
+          if (kind === 'iban' && !ibanValid(value) && !(await confirmDialog('رقم الآيبان لا يجتاز التحقق (mod-97) وقد يكون فيه خطأ. حفظه مع ذلك؟', { okText: 'حفظ' }))) return;
+          const { error } = await sb.from('recipient_accounts').insert({ recipient_key: key, kind, value, last4: value.slice(-4), confirmed: true, source: 'manual', created_by: S.session.user.email });
+          if (error) throw error;
+          S.accounts = await q(sb.from('recipient_accounts').select('*').order('created_at'), 'accounts');
+          toast('أُضيف الحساب');
+          draw();
+        } else if (e.target.closest('[data-acc-del]')) {
+          if (!(await confirmDialog('حذف هذا الحساب من سجل المستلم؟ لن تتأثر الإيصالات المحفوظة.', { danger: true, okText: 'حذف' }))) return;
+          const { error } = await sb.from('recipient_accounts').delete().eq('id', e.target.closest('[data-acc-del]').dataset.accDel);
+          if (error) throw error;
+          S.accounts = await q(sb.from('recipient_accounts').select('*').order('created_at'), 'accounts');
+          draw();
+        } else if (e.target.closest('[data-acc-confirm]')) {
+          const { error } = await sb.from('recipient_accounts').update({ confirmed: true }).eq('id', e.target.closest('[data-acc-confirm]').dataset.accConfirm);
+          if (error) throw error;
+          S.accounts = await q(sb.from('recipient_accounts').select('*').order('created_at'), 'accounts');
+          draw();
+        }
+      } catch (err) {
+        toast(`تعذر الحفظ: ${err.message}`);
+      }
+    };
+  },
+
+  async whatsapp(body) {
+    let st;
+    try {
+      st = await api('/api/status');
+    } catch (err) {
+      body.innerHTML = `<div class="box"><b>تعذر الوصول إلى الخادم</b><div class="muted">${esc(err.message)} — قد يكون الخادم في وضع السكون (Render المجاني). أعد المحاولة بعد دقيقة.</div></div>`;
+      return;
+    }
+    const wa = st.whatsapp || {};
+    body.innerHTML = `<div class="box">
+        <div class="switch"><span>الحالة</span><b>${esc(wa.status || '—')}</b></div>
+        <div class="switch"><span>الحساب المربوط</span><span class="num">${esc(wa.account || '—')}</span></div>
+        <div class="switch"><span>المجموعة</span><span>${esc(wa.target_group_name || (wa.target_group_configured ? 'محددة' : 'غير محددة'))}</span></div>
+        <div class="switch"><span>آخر رسالة</span><span>${esc(wa.last_message_at ? timeAgo(wa.last_message_at) : '—')}</span></div>
+        <div class="switch"><span>المهام: بالانتظار / فاشلة</span><span class="num">${st.jobs ? `${st.jobs.pending} / ${st.jobs.failed + st.jobs.dead}` : '—'}</span></div>
+        <div class="switch"><span>ذاكرة الخادم</span><span class="num">${st.memory_mb} MB</span></div>
+        <div class="muted" style="font-size:12px;margin-top:6px">${icon('shield-check', 14)} وضع القراءة فقط: لا إرسال ولا ردود ولا تعليم كمقروء، ومجموعة واحدة فقط.</div>
+      </div>
+      ${st.qr_svg ? `<div class="box" style="text-align:center"><b>امسح الرمز من واتساب ← الأجهزة المرتبطة</b><div class="qr" style="margin-top:8px">${st.qr_svg}</div></div>` : ''}
+      ${wa.status !== 'connected' ? `<div class="box"><b>الربط برقم الهاتف</b><div class="grid2" style="margin-top:6px"><div class="field"><label>الرقم مع رمز الدولة</label><input id="pair-phone" inputmode="numeric" placeholder="9677xxxxxxxx"></div><div class="field" style="justify-content:flex-end"><button class="btn" id="pair-btn">${icon('link', 15)} طلب كود الربط</button></div></div><div id="pair-out" class="num" style="font-size:22px;font-weight:700;text-align:center"></div></div>` : ''}
+      ${st.groups.length ? `<div class="box"><b>اختيار المجموعة المصدر</b>${st.groups.map((g) => `<div class="acct"><span class="grow">${esc(g.subject)} <span class="muted">(${g.size})</span></span>${g.selected ? '<span class="badge green">المحددة</span>' : `<button class="btn btn-sm" data-group="${esc(g.id)}">اختيار</button>`}</div>`).join('')}</div>` : ''}
+      <div class="box"><b>إعادة الربط</b><div class="muted" style="font-size:13px">يحذف بيانات جلسة واتساب الحالية فقط (تبقى الإيصالات والإعدادات) ويعرض رمز QR جديدًا. استخدمه فقط عند الخروج من الهاتف.</div><button class="btn btn-danger btn-sm" id="relink" style="margin-top:6px">إعادة الربط</button></div>`;
+    body.onclick = async (e) => {
+      try {
+        if (e.target.closest('#pair-btn')) {
+          const r = await api('/api/whatsapp/pair', { phone: body.querySelector('#pair-phone').value });
+          body.querySelector('#pair-out').textContent = r.already_connected ? 'متصل بالفعل' : r.code || '';
+        } else if (e.target.closest('[data-group]')) {
+          await api('/api/whatsapp/select-group', { jid: e.target.closest('[data-group]').dataset.group });
+          toast('تم تحديد المجموعة');
+          SETTINGS_TABS.whatsapp(body);
+        } else if (e.target.closest('#relink')) {
+          if (!(await confirmDialog('سيتم فصل جلسة واتساب الحالية وستحتاج لمسح رمز QR جديد.', { danger: true, okText: 'إعادة الربط', typed: 'RELINK' }))) return;
+          await api('/api/whatsapp/relink', { confirm: 'RELINK' });
+          toast('جارٍ إنشاء جلسة جديدة…');
+          setTimeout(() => SETTINGS_TABS.whatsapp(body), 4000);
+        }
+      } catch (err) {
+        toast(`تعذر التنفيذ: ${err.message}`);
+      }
+    };
+  },
+
+  async general(body) {
+    const zones = ['Asia/Riyadh', 'Asia/Aden', 'Asia/Dubai', 'Africa/Cairo', 'Europe/Istanbul'];
+    const days = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+    body.innerHTML = `<div class="grid2">
+      <div class="field"><label>المنطقة الزمنية</label><select id="s-tz">${zones.map((z) => `<option ${z === tz() ? 'selected' : ''}>${z}</option>`).join('')}</select></div>
+      <div class="field"><label>بداية الأسبوع</label><select id="s-ws">${days.map((d, i) => `<option value="${i}" ${Number(S.settings.week_start) === i ? 'selected' : ''}>${d}</option>`).join('')}</select></div>
+      <div class="field"><label>سياسة الإيصالات المتأخرة</label><select id="s-late"><option value="transaction_date" ${S.settings.late_receipt_policy !== 'received_date' ? 'selected' : ''}>حسب تاريخ الحوالة الفعلي</option><option value="received_date" ${S.settings.late_receipt_policy === 'received_date' ? 'selected' : ''}>حسب وقت وصول الإيصال</option></select></div>
+    </div>
+    <div class="box muted" style="font-size:13px">حسب تاريخ الحوالة: إيصال حوالة الأمس الذي يصل اليوم يُحتسب في إجمالي الأمس (وفي الأسبوع والشهر إن كان ضمنهما) ولا يُضاف إلى «اليوم». وفي كل الحالات: الإيصال الذي وصل قبل آخر تصفير لا يعود للعداد بعده.</div>
+    <div style="display:flex;justify-content:flex-end"><button class="btn btn-primary" id="s-save">${icon('check', 16)} حفظ</button></div>`;
+    body.querySelector('#s-save').onclick = async () => {
+      try {
+        for (const [key, value] of [
+          ['timezone', body.querySelector('#s-tz').value],
+          ['week_start', Number(body.querySelector('#s-ws').value)],
+          ['late_receipt_policy', body.querySelector('#s-late').value],
+        ]) {
+          const { error } = await sb.from('app_settings').upsert({ key, value, updated_at: new Date().toISOString(), updated_by: S.session.user.email });
+          if (error) throw error;
+          S.settings[key] = value;
+        }
+        toast('تم حفظ الإعدادات');
+        render();
+      } catch (err) {
+        toast(`تعذر الحفظ: ${err.message}`);
+      }
+    };
+  },
+
+  async alerts(body) {
+    const perm = 'Notification' in window ? Notification.permission : 'unsupported';
+    body.innerHTML = `<label class="switch"><span>${icon('volume-2', 16)} صوت عند وصول إيصال لغير الأربعة أو بحاجة للمراجعة</span><input type="checkbox" id="a-sound" ${S.prefs.sound ? 'checked' : ''}></label>
+      <label class="switch"><span>${icon('bell', 16)} إشعارات المتصفح (عندما تكون الصفحة في الخلفية)</span><input type="checkbox" id="a-notify" ${S.prefs.browserNotify ? 'checked' : ''} ${perm === 'unsupported' ? 'disabled' : ''}></label>
+      <div class="muted" style="font-size:12px">حالة إذن الإشعارات: ${esc({ granted: 'مسموح', denied: 'مرفوض (غيّره من إعدادات المتصفح)', default: 'لم يُطلب بعد', unsupported: 'غير مدعوم' }[perm])}. التنبيه لا يتكرر لنفس الإيصال بعد إعادة التحميل.</div>
+      <button class="btn btn-sm" id="a-test">${icon('volume-2', 14)} تجربة الصوت</button>`;
+    body.querySelector('#a-sound').onchange = (e) => {
+      S.prefs.sound = e.target.checked;
+      savePrefs();
+      if (e.target.checked) beep();
+    };
+    body.querySelector('#a-test').onclick = beep;
+    body.querySelector('#a-notify').onchange = async (e) => {
+      if (e.target.checked && Notification.permission !== 'granted') {
+        const p = await Notification.requestPermission();
+        if (p !== 'granted') {
+          e.target.checked = false;
+          toast('لم يُسمح بالإشعارات');
+        }
+      }
+      S.prefs.browserNotify = e.target.checked;
+      savePrefs();
+    };
+  },
+
+  async ai(body) {
+    let st = null;
+    try {
+      st = await api('/api/status');
+    } catch {
+      /* الخادم غير متاح */
+    }
+    const v = st ? st.vision : null;
+    body.innerHTML = `<div class="box"><b>${icon('bot', 16)} نموذج الرؤية (اختياري)</b>
+      <p class="muted" style="font-size:13px;margin:6px 0">الوضع الافتراضي محلي بالكامل (LOCAL_ONLY): لا تُرسل أي صورة أو PDF لأي جهة خارجية. عند التفعيل يُستخدم النموذج فقط للحقول غير المؤكدة (HYBRID)، ويُطلب من المزود عدم الاحتفاظ بالبيانات. قد يُحتسب على حسابك في OpenRouter حسب النموذج.</p>
+      <div class="switch"><span>مفتاح OpenRouter على الخادم</span><b>${v ? (v.has_key ? 'موجود' : 'غير موجود') : 'غير معروف'}</b></div>
+      <div class="switch"><span>النموذج</span><span class="num">${esc(v ? v.model || 'غير محدد (VISION_MODEL)' : '—')}</span></div>
+      <div class="switch"><span>الوضع الفعلي الآن</span><b>${esc(v ? v.mode : '—')}</b></div>
+      <label class="switch"><span>أوافق على إرسال صور الإيصالات غير الواضحة إلى نموذج الرؤية</span><input type="checkbox" id="ai-on" ${S.settings.vision_enabled === true ? 'checked' : ''}></label>
+      ${v && (!v.has_key || !v.model) ? '<div class="muted" style="font-size:12px">لن يعمل حتى يُضاف OPENROUTER_API_KEY و VISION_MODEL في متغيرات بيئة Render.</div>' : ''}</div>`;
+    body.querySelector('#ai-on').onchange = async (e) => {
+      const on = e.target.checked;
+      if (on && !(await confirmDialog('سيتم إرسال صور/ملفات الإيصالات غير الواضحة فقط إلى مزود خارجي (OpenRouter) لاستخراج الحقول. هل توافق؟', { okText: 'أوافق' }))) {
+        e.target.checked = false;
+        return;
+      }
+      const { error } = await sb.from('app_settings').upsert({ key: 'vision_enabled', value: on, updated_at: new Date().toISOString(), updated_by: S.session.user.email });
+      if (error) {
+        e.target.checked = !on;
+        return toast(`تعذر الحفظ: ${error.message}`);
+      }
+      S.settings.vision_enabled = on;
+      toast(on ? 'تم التفعيل' : 'تم الإيقاف — المعالجة محلية فقط');
+    };
+  },
+
+  async data(body) {
+    const proposals = S.receipts.filter((r) => r.proposed_at && !r.deleted_at);
+    const legacy = S.receipts.filter((r) => r.legacy && !r.deleted_at).length;
+    body.innerHTML = `<div class="box"><b>إعادة معالجة الإيصالات</b>
+        <p class="muted" style="font-size:13px;margin:6px 0">تُعاد قراءة الإيصالات بالمحرك الجديد وتظهر النتيجة «مقترحًا» تراجعه قبل التطبيق. التعديلات اليدوية لا تُستبدل إلا بموافقتك.</p>
+        <div class="grid2"><div class="field"><label>النطاق</label><select id="bulk-scope"><option value="legacy">الإيصالات القديمة (${legacy})</option><option value="needs_review">بحاجة للمراجعة</option><option value="failed">الفاشلة</option><option value="all">الكل (آخر 500)</option></select></div>
+        <div class="field" style="justify-content:flex-end"><button class="btn" id="bulk-run">${icon('refresh-cw', 15)} بدء إعادة المعالجة</button></div></div></div>
+      <div class="box"><b>المقترحات الجاهزة: ${proposals.length}</b>
+        <p class="muted" style="font-size:13px;margin:6px 0">راجع كل مقترح من «التفاصيل» أو طبّق كل المقترحات الخالية من تعارض مع تعديل يدوي.</p>
+        <button class="btn btn-primary btn-sm" id="apply-all" ${proposals.length ? '' : 'disabled'}>${icon('list-checks', 15)} تطبيق المقترحات الآمنة</button></div>
+      <div class="box"><b>المهام الفاشلة</b><div style="margin-top:6px"><button class="btn btn-sm" id="retry-jobs">${icon('rotate-ccw', 14)} إعادة المحاولة</button></div></div>
+      <div class="box"><b>تصدير</b><div style="margin-top:6px"><button class="btn btn-sm" id="exp">${icon('file-down', 14)} تصدير CSV (حسب الفلتر الحالي)</button></div></div>`;
+    body.onclick = async (e) => {
+      try {
+        if (e.target.closest('#bulk-run')) {
+          const r = await api('/api/receipts/reprocess-bulk', { scope: body.querySelector('#bulk-scope').value });
+          toast(`أُضيف ${r.queued} إيصال لطابور إعادة المعالجة`);
+        } else if (e.target.closest('#apply-all')) {
+          const { data } = await sb.from('receipts').select('id,proposed_extraction').not('proposed_at', 'is', null).is('deleted_at', null);
+          const safe = (data || []).filter((r) => r.proposed_extraction && !(r.proposed_extraction.manual_conflicts || []).length).map((r) => r.id);
+          if (!safe.length) return toast('لا توجد مقترحات خالية من التعارض');
+          if (!(await confirmDialog(`تطبيق ${safe.length} مقترح؟ (المقترحات المتعارضة مع تعديل يدوي تبقى للمراجعة)`, { okText: 'تطبيق' }))) return;
+          const r = await api('/api/receipts/apply-proposal', { ids: safe });
+          toast(`طُبق ${r.results.filter((x) => x.applied).length} مقترح`);
+          await loadAll();
+          render();
+        } else if (e.target.closest('#retry-jobs')) {
+          const r = await api('/api/jobs/retry', {});
+          toast(`أُعيدت ${r.requeued} مهمة للطابور`);
+        } else if (e.target.closest('#exp')) exportCsv();
+      } catch (err) {
+        toast(`تعذر التنفيذ: ${err.message}`);
+      }
+    };
+  },
+
+  async log(body) {
+    const audit = await q(sb.from('audit_log').select('*').order('at', { ascending: false }).limit(100), 'audit');
+    body.innerHTML = `<div class="box"><b>سجل التصفير</b>${S.resets.slice(0, 50).map((r) => `<div class="acct"><span class="grow">${esc(recipientLabel(r.recipient_key))} · ${PERIOD_LABEL[r.period]}</span><span class="muted">${esc(fmtDateTime(r.reset_at, tz()))} · ${esc(r.created_by || '')}${r.undone_at ? ' · <b>متراجع عنه</b>' : ''}</span></div>`).join('') || '<div class="muted">لا يوجد</div>'}</div>
+      <div class="box"><b>سجل العمليات</b>${audit.map((a) => `<div class="acct"><span class="grow">${esc(a.action)} · ${esc(a.entity || '')} ${a.details ? `<span class="muted">${esc(Object.keys(a.details).slice(0, 4).map((k) => FIELD_LABELS[k] || k).join('، '))}</span>` : ''}</span><span class="muted">${esc(a.actor || '')} · ${esc(fmtDateTime(a.at, tz()))}</span></div>`).join('') || '<div class="muted">لا يوجد</div>'}</div>`;
+  },
+};
+
+function ibanValid(iban) {
+  const s = iban.slice(4) + iban.slice(0, 4);
+  let rem = 0;
+  for (const ch of s) {
+    const v = /\d/.test(ch) ? ch : String(ch.charCodeAt(0) - 55);
+    for (const d of v) rem = (rem * 10 + Number(d)) % 97;
+  }
+  return rem === 1;
+}
+
+// ===== الأحداث =====
+app.addEventListener('click', async (e) => {
+  const copy = e.target.closest('[data-copy]');
+  if (copy && !e.target.closest('button')) return copyText(copy.dataset.copy);
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  const act = b.dataset.act;
+  const id = b.dataset.id;
+  if (act === 'select') {
+    S.selected = b.dataset.key ? (S.selected === b.dataset.key ? null : b.dataset.key) : null;
+    S.limit = 30;
+    render();
+  } else if (act === 'refresh') {
+    b.querySelector('svg').classList.add('spin');
+    try {
+      await loadAll();
+      render();
+      toast('تم التحديث');
+    } catch (err) {
+      toast(err.message);
+    }
+  } else if (act === 'theme') {
+    S.prefs.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    savePrefs();
+    applyTheme();
+    render();
+  } else if (act === 'settings') settingsDialog();
+  else if (act === 'logout') {
+    if (await confirmDialog('تسجيل الخروج من هذا الجهاز؟', { okText: 'خروج' })) await sb.auth.signOut();
+  } else if (act === 'move') moveReceipt(id, b.dataset.to);
+  else if (act === 'ack') updateReceipt(id, { acknowledged_at: new Date().toISOString() }, { quiet: true });
+  else if (act === 'ack-all') {
+    const ids = filtered().filter((r) => !r.acknowledged_at).map((r) => r.id);
+    if (ids.length) {
+      const { error } = await sb.from('receipts').update({ acknowledged_at: new Date().toISOString() }).in('id', ids);
+      if (error) return toast(error.message);
+      await loadAll();
+      render();
+    }
+  } else if (act === 'edit') editDialog(S.receipts.find((r) => r.id === id));
+  else if (act === 'details') detailsDialog(id);
+  else if (act === 'more') moreMenu(id);
+  else if (act === 'reset') doReset(b.dataset.key, b.dataset.period);
+  else if (act === 'undo-reset') undoReset(b.dataset.key, b.dataset.period);
+  else if (act === 'toggle-filters') {
+    S.filters.showFilters = !S.filters.showFilters;
+    render();
+  } else if (act === 'clear-filters') {
+    S.filters = { ...S.filters, q: '', from: '', to: '', bank: '', type: '', status: '' };
+    render();
+  } else if (act === 'export') exportCsv();
+  else if (act === 'more-rows') {
+    S.limit += 30;
+    render();
+  }
+});
+
+let searchTimer = null;
+app.addEventListener('input', (e) => {
+  if (e.target.id === 'q') {
+    S.filters.q = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(render, 200);
+  }
+});
+app.addEventListener('change', (e) => {
+  const map = { 'f-from': 'from', 'f-to': 'to', 'f-bank': 'bank', 'f-type': 'type', 'f-status': 'status', 'f-sort': 'sort' };
+  if (map[e.target.id]) {
+    S.filters[map[e.target.id]] = e.target.value;
+    S.limit = 30;
+    render();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !isViewerOpen()) closeTopModal();
+});
+setInterval(() => {
+  const el = document.getElementById('last-sync');
+  if (el && S.lastSync) el.textContent = timeAgo(S.lastSync);
+}, 30000);
+
+// ===== الدخول =====
+function renderLogin(message = '') {
+  closeViewer();
+  app.innerHTML = `<div class="login"><form class="login-card" id="login-form" autocomplete="on">
+    <div class="brand"><div class="brand-mark">${icon('wallet', 20)}</div><h1>إدارة الحوالات</h1></div>
+    <p class="muted" style="margin:0">سجّل الدخول بحساب المشرف. التسجيل الذاتي مغلق.</p>
+    <div class="field"><label for="email">البريد الإلكتروني</label><input id="email" type="email" required autocomplete="username" inputmode="email"></div>
+    <div class="field"><label for="password">كلمة المرور</label><input id="password" type="password" required autocomplete="current-password"></div>
+    <div class="error" id="login-error">${esc(message)}</div>
+    <button class="btn btn-primary" type="submit">${icon('lock', 16)} دخول</button>
+  </form></div>`;
+  document.getElementById('login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = e.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    const { error } = await sb.auth.signInWithPassword({ email: e.target.email.value.trim(), password: e.target.password.value });
+    btn.disabled = false;
+    if (error) document.getElementById('login-error').textContent = error.message === 'Invalid login credentials' ? 'بيانات الدخول غير صحيحة' : error.message;
+  });
+}
+
+async function startApp(session) {
+  S.session = session;
+  app.innerHTML = `<div class="login"><div class="muted">${icon('loader-circle', 22, 'spin')} جارٍ تحميل البيانات…</div></div>`;
+  try {
+    await loadAll();
+  } catch (err) {
+    // مستخدم مسجل لكنه ليس مشرفًا: RLS تمنع البيانات
+    return renderLogin(`لا تملك صلاحية الوصول (${err.message}). تواصل مع مالك النظام.`);
+  }
+  // لا تنبيهات صوتية لما كان موجودًا قبل فتح الصفحة
+  for (const r of S.receipts) if (['other_recipient', 'needs_review'].includes(r.status)) notified.add(r.id);
+  render();
+  subscribe();
+}
+
+sb.auth.onAuthStateChange((event, session) => {
+  if (event === 'SIGNED_OUT' || !session) {
+    S.session = null;
+    if (channel) sb.removeChannel(channel);
+    channel = null;
+    renderLogin();
+  } else if (event === 'SIGNED_IN' && (!S.session || S.session.user.id !== session.user.id)) startApp(session);
+  else if (event === 'TOKEN_REFRESHED') S.session = session;
+});
+
+sb.auth.getSession().then(({ data }) => {
+  if (data && data.session) startApp(data.session);
+  else renderLogin();
+});
+
+if (TEST) window.__APP_STATE__ = S;

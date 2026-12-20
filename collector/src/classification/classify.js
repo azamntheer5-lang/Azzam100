@@ -1,0 +1,227 @@
+'use strict';
+
+// تصنيف المستلم وفق أولويات صارمة تمنع الخلط بين المرسل والمستلم:
+// 1) آيبان المستفيد الكامل 2) رقم حساب المستفيد الكامل 3) الحساب المخفي/آخر 4 أرقام + اسم أو قرينة مستقلة
+// 4) الاسم الكامل بعد التطبيع 5) الاسم البديل مع قرائن 6) مطابقة تقريبية بأدلة كافية.
+// لا يُستخدم أي حقل من جهة المرسل للتصنيف إطلاقًا.
+
+const { nameTokens, normalizeForMatch } = require('../utils/text');
+const { digitsOnly, normalizeIban } = require('../utils/accounts');
+
+function levenshtein(a, b) {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (!m) return n;
+  if (!n) return m;
+  let prev = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+
+function tokenEq(a, b) {
+  if (a === b) return true;
+  // «عبدالله» و«عبد الله»
+  if (a.replace(/\s/g, '') === b.replace(/\s/g, '')) return true;
+  if (a.length >= 4 && b.length >= 4 && levenshtein(a, b) <= 1) return true;
+  return false;
+}
+
+// دمج «عبد» مع الكلمة التالية وتوحيد «ال» حتى تتطابق الصيغ المختلفة
+function canonicalTokens(name) {
+  const t = nameTokens(name).filter((x) => x !== '*');
+  const out = [];
+  for (let i = 0; i < t.length; i++) {
+    if ((t[i] === 'عبد' || t[i] === 'ابو' || t[i] === 'بن') && t[i + 1] && t[i] !== 'بن') {
+      out.push(t[i] + t[i + 1]);
+      i++;
+    } else out.push(t[i]);
+  }
+  return out;
+}
+
+function prepareRegistry(recipients) {
+  return (recipients || [])
+    .filter((r) => r && r.key && r.active !== false)
+    .map((r) => {
+      const accounts = (r.accounts || []).filter((a) => a && a.value && a.confirmed !== false);
+      const ibans = accounts.filter((a) => a.kind === 'iban').map((a) => normalizeIban(a.value));
+      const nums = accounts.filter((a) => a.kind !== 'iban' && a.kind !== 'masked').map((a) => digitsOnly(a.value));
+      const last4s = new Set(accounts.map((a) => a.last4 || digitsOnly(a.value).slice(-4)).filter((x) => x && x.length === 4));
+      const fullNames = [r.full_name, ...(r.full_name_variants || [])].filter(Boolean);
+      const fullTokens = fullNames.map(canonicalTokens).filter((t) => t.length);
+      const aliasTokens = new Set([r.display_name, ...(r.aliases || [])].filter(Boolean).flatMap((a) => canonicalTokens(a)));
+      if (fullTokens[0] && fullTokens[0][0]) aliasTokens.add(fullTokens[0][0]);
+      return { ...r, ibans, nums, last4s, fullTokens, aliasTokens };
+    });
+}
+
+// قياس تطابق الاسم المستخرج مع أسماء المستلم المسجلة
+function nameEvidence(name, R) {
+  const tokens = canonicalTokens(name);
+  if (!tokens.length) return { score: 0, first: false, full: false, overlap: 0, tokens };
+  const first = [...R.aliasTokens].some((a) => tokenEq(tokens[0], a));
+  let bestOverlap = 0;
+  let full = false;
+  for (const ft of R.fullTokens) {
+    let matched = 0;
+    const used = new Set();
+    for (const t of tokens) {
+      const idx = ft.findIndex((f, i) => !used.has(i) && tokenEq(t, f));
+      if (idx >= 0) {
+        used.add(idx);
+        matched += 1;
+      }
+    }
+    const overlap = matched / Math.max(tokens.length, 1);
+    const coverage = matched / ft.length;
+    if (overlap > bestOverlap) bestOverlap = overlap;
+    if (matched >= Math.min(3, ft.length) && overlap >= 0.99 && coverage >= 0.74 && tokenEq(tokens[0], ft[0])) full = true;
+  }
+  const score = full ? 1 : first ? 0.5 + 0.5 * bestOverlap : 0.6 * bestOverlap;
+  return { score, first, full, overlap: bestOverlap, tokens };
+}
+
+// توافق الاسم المخفي (فر* ف** عا*** ال******) مع الاسم الكامل بالبادئات
+function maskedCompatible(masked, R) {
+  if (!masked) return false;
+  const parts = normalizeForMatch(masked)
+    .split(/\s+/)
+    .map((p) => p.replace(/\*+/g, ''))
+    .filter((p) => p.length > 0);
+  if (parts.length < 2) return false;
+  return R.fullTokens.some((ft) => {
+    if (ft.length < parts.length) return false;
+    return parts.every((p, i) => ft[i].startsWith(p) || (p === 'ال' && ft[i].startsWith('ال')));
+  });
+}
+
+function classify(fields, recipients, { nameQuality = 1, settings = {} } = {}) {
+  const reg = prepareRegistry(recipients);
+  const v = (f) => (fields[f] && fields[f].value !== undefined ? fields[f].value : fields[f]) || null;
+  const recip = {
+    name: v('recipient_name'),
+    masked: v('recipient_name_masked'),
+    iban: v('recipient_iban') ? normalizeIban(v('recipient_iban')) : null,
+    account: v('recipient_account') ? digitsOnly(v('recipient_account')) : null,
+    last4: v('recipient_account_last4') ? String(v('recipient_account_last4')) : null,
+  };
+  if (!recip.last4 && recip.iban) recip.last4 = recip.iban.slice(-4);
+  if (!recip.last4 && recip.account) recip.last4 = recip.account.slice(-4);
+
+  const sender = { name: v('sender_name'), iban: v('sender_iban'), account: v('sender_account'), last4: v('sender_account_last4') };
+
+  const evaluations = reg.map((R) => {
+    const ne = recip.name ? nameEvidence(recip.name, R) : { score: 0, first: false, full: false, overlap: 0, tokens: [] };
+    const ev = {
+      key: R.key,
+      iban: Boolean(recip.iban && R.ibans.includes(recip.iban)),
+      account: Boolean(recip.account && R.nums.includes(recip.account)),
+      last4: Boolean(recip.last4 && R.last4s.has(recip.last4)),
+      name: ne,
+      masked: maskedCompatible(recip.masked, R),
+    };
+    // أعلى مستوى أولوية محقق
+    let level = 0;
+    let reason = null;
+    // قرينة اسمية مستقلة: الاسم الكامل، أو الاسم الأول (أحد الأسماء البديلة)، أو تطابق معظم الكلمات، أو اسم مخفي متوافق
+    const nameSupport = ne.full || ne.first || ne.overlap >= 0.66 || ev.masked;
+    if (ev.iban) [level, reason] = [1, 'exact_recipient_iban'];
+    else if (ev.account) [level, reason] = [2, 'exact_recipient_account'];
+    else if (ev.last4 && nameSupport) [level, reason] = [3, 'masked_account_with_name'];
+    else if (ne.full) [level, reason] = [4, 'full_name_match'];
+    else if (ne.first && ne.tokens.length >= 2 && ne.overlap >= 0.5) [level, reason] = [5, 'alias_with_context'];
+    else if (ne.first && (R.allow_alias_only || settings.allowAliasOnly) && ne.tokens.length >= 1) [level, reason] = [5, 'alias_only_allowed'];
+    else if (ne.score >= 0.75 && ne.tokens.length >= 3) [level, reason] = [6, 'fuzzy_name'];
+    ev.level = level;
+    ev.reason = reason;
+    ev.weak = { last4Only: ev.last4 && !nameSupport, aliasOnly: ne.first && !level };
+    return ev;
+  });
+
+  const matched = evaluations.filter((e) => e.level > 0).sort((a, b) => a.level - b.level);
+  const result = {
+    category: null,
+    status: 'needs_review',
+    reason: null,
+    confidence: 0,
+    review_reasons: [],
+    suggestions: [],
+    evidence: evaluations.filter((e) => e.level || e.weak.last4Only || e.weak.aliasOnly).map((e) => ({ key: e.key, level: e.level, reason: e.reason, last4: e.last4, name_score: Number(e.name.score.toFixed(2)) })),
+    sender_is_registered: null,
+  };
+
+  // معلومة فقط: هل المرسل أحد المستلمين الأربعة؟ (لا تؤثر في التصنيف)
+  for (const R of reg) {
+    const sn = sender.name ? nameEvidence(sender.name, R) : null;
+    const sIban = sender.iban && R.ibans.includes(normalizeIban(sender.iban));
+    if ((sn && sn.full) || sIban) result.sender_is_registered = R.key;
+  }
+
+  const LEVEL_CONF = { 1: 0.99, 2: 0.98, 3: 0.93, 4: 0.9, 5: 0.8, 6: 0.7 };
+
+  if (matched.length) {
+    const top = matched[0];
+    const sameLevel = matched.filter((m) => m.level === top.level && m.key !== top.key);
+    // تعارض: الحساب يشير لشخص والاسم يشير لشخص آخر
+    const nameOther = evaluations.find((e) => e.key !== top.key && (e.name.full || (e.name.first && e.name.overlap >= 0.5)));
+    const topNameWeak = recip.name && nameQuality >= 0.8 && top.name.overlap === 0 && !top.name.first && !top.masked;
+    if (sameLevel.length) {
+      result.review_reasons.push('ambiguous_recipient');
+      result.suggestions = [top.key, ...sameLevel.map((s) => s.key)];
+    } else if (top.level <= 3 && nameOther) {
+      result.review_reasons.push('name_account_conflict');
+      result.suggestions = [top.key, nameOther.key];
+    } else if (top.level <= 2 && topNameWeak && canonicalTokens(recip.name).length >= 2) {
+      result.review_reasons.push('name_account_mismatch');
+      result.suggestions = [top.key];
+    } else {
+      result.category = top.key;
+      result.status = 'auto_classified';
+      result.reason = top.reason;
+      result.confidence = LEVEL_CONF[top.level] * (top.level >= 4 ? Math.max(0.6, nameQuality) : 1);
+      // مستوى 6 (تقريبي) يحتاج تأكيدًا إذا كانت جودة الاسم منخفضة
+      if (top.level === 6 && nameQuality < 0.85) {
+        result.category = null;
+        result.status = 'needs_review';
+        result.review_reasons.push('fuzzy_name_low_quality');
+        result.suggestions = [top.key];
+      }
+    }
+    if (result.status === 'needs_review') result.reason = top.reason;
+    return result;
+  }
+
+  const weakLast4 = evaluations.filter((e) => e.weak.last4Only);
+  const weakAlias = evaluations.filter((e) => e.weak.aliasOnly);
+  if (weakLast4.length || weakAlias.length) {
+    result.review_reasons.push(weakLast4.length ? 'last4_only' : 'alias_only');
+    result.suggestions = [...new Set([...weakLast4, ...weakAlias].map((e) => e.key))];
+    return result;
+  }
+
+  // لا تطابق مع الأربعة
+  const goodName = recip.name && canonicalTokens(recip.name).length >= 2 && nameQuality >= 0.7;
+  if (goodName) {
+    result.category = 'other';
+    result.status = 'other_recipient';
+    result.reason = 'recipient_not_registered';
+    result.confidence = 0.85 * nameQuality;
+    return result;
+  }
+  if (recip.iban || recip.account) {
+    result.review_reasons.push('unknown_recipient_account');
+    return result;
+  }
+  result.review_reasons.push(recip.name ? 'recipient_name_unclear' : 'recipient_not_found');
+  return result;
+}
+
+module.exports = { classify, prepareRegistry, nameEvidence, maskedCompatible, canonicalTokens, levenshtein };

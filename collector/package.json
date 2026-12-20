@@ -1,19 +1,33 @@
 {
   "name": "whatsapp-supabase-receipt-collector",
-  "version": "3.4.0",
-  "description": "Automatic hybrid (local + AI) read-only WhatsApp group receipt collector pushing to Supabase",
+  "version": "4.0.0",
+  "private": true,
+  "description": "Read-only WhatsApp group receipt collector with a multi-stage extraction pipeline (PDF text + OCR + bank parsers + recipient classification) backed by Supabase",
   "main": "index.js",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "start": "node index.js"
+    "start": "node --max-old-space-size=384 index.js",
+    "test": "node --test \"tests/*.test.js\" \"tests/*.test.mjs\"",
+    "eval:real": "node tests/tools/eval-real.js",
+    "test:ui": "node tests/ui/ui.e2e.js",
+    "fixtures": "node tests/fixtures/generate.js"
   },
   "dependencies": {
+    "@napi-rs/canvas": "^0.1.80",
     "@supabase/supabase-js": "^2.49.1",
+    "@tesseract.js-data/ara": "1.0.0",
+    "@tesseract.js-data/eng": "1.0.0",
+    "baileys": "7.2.4",
     "dotenv": "^16.4.7",
-    "pdf-parse": "^1.1.1",
+    "pdfjs-dist": "^4.10.38",
     "pino": "^9.6.0",
-    "qrcode-terminal": "^0.12.0",
-    "baileys": "^7.2.4",
-    "tesseract.js": "^5.1.1",
-    "sharp": "^0.33.5"
+    "qrcode": "^1.5.4",
+    "sharp": "^0.33.5",
+    "tesseract.js": "^5.1.1"
+  },
+  "devDependencies": {
+    "pg": "^8.23.1"
   }
 }

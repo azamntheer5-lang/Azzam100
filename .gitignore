@@ -3,3 +3,9 @@ node_modules/
 auth_info/
 downloads/
 .DS_Store
+
+# v4: بيانات خاصة لا تُرفع أبدًا
+supabase/seed_private*.sql
+*.private.json
+real-samples/
+collector/.tessdata/
