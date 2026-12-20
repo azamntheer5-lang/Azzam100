@@ -314,7 +314,7 @@ function extractLabeledName(lines, sameLineRegex, standaloneLabelRegex) {
         .replace(/\(.*?\)/g, '')
         .replace(/\b\d{6,}\b/g, '')
         .trim();
-      if (cleaned.length >= 2 && cleaned.length <= 70) return cleaned;
+      if (cleaned.length >= 3 && cleaned.length <= 70 && !/[\uFB50-\uFDFF\uFE70-\uFEFFٮڡ?!$]/.test(cleaned)) return cleaned;
     }
     if (standaloneLabelRegex && standaloneLabelRegex.test(line) && i + 1 < lines.length) {
       const nextLine = lines[i + 1]
@@ -322,8 +322,9 @@ function extractLabeledName(lines, sameLineRegex, standaloneLabelRegex) {
         .replace(/\b\d{6,}\b/g, '')
         .trim();
       if (
-        nextLine.length >= 2 &&
+        nextLine.length >= 3 &&
         nextLine.length <= 70 &&
+        !/[\uFB50-\uFDFF\uFE70-\uFEFFٮڡ?!$]/.test(nextLine) &&
         !/^(?:SA\d{6,}|\d{4,}|المبلغ|البنك|الآيبان|الايبان|التاريخ|الوقت|إلى|الى|من)$/i.test(nextLine)
       ) {
         return nextLine;
