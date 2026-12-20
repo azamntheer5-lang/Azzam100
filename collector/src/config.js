@@ -29,6 +29,7 @@ const config = {
   defaultTimezone: process.env.DEFAULT_TIMEZONE || 'Asia/Riyadh',
   // للاختبار المحلي فقط: تعطيل واتساب مع إبقاء بقية الخادم
   disableWhatsApp: process.env.DISABLE_WHATSAPP === '1',
+  whatsappStartDelayMs: Number(process.env.WHATSAPP_START_DELAY_MS ?? 75000),
 };
 
 module.exports = config;

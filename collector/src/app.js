@@ -15,18 +15,28 @@ let isLeader = false;
 let leaseTimer = null;
 let heartbeatTimer = null;
 let shuttingDown = false;
+const bootAt = Date.now();
+let waStartTimer = null;
 
 async function becomeLeader() {
   isLeader = true;
   log.info(`هذه النسخة هي النشطة (${config.instanceId})`);
   worker.start({ whatsapp });
-  if (!config.disableWhatsApp) {
-    await whatsapp.start({ onMessage: (raw, desc) => worker.onWhatsAppMessage(raw, desc) });
-  }
+  if (config.disableWhatsApp) return;
+  // أثناء النشر على Render تعمل النسخة القديمة والجديدة معًا لفترة قصيرة؛ الاتصال بنفس الجلسة
+  // من نسختين يجعلهما تطردان بعضهما. ننتظر بعد الإقلاع حتى تُطفأ القديمة ثم نتصل.
+  const wait = Math.max(0, bootAt + config.whatsappStartDelayMs - Date.now());
+  if (wait > 0) log.info(`بدء واتساب بعد ${Math.round(wait / 1000)} ثانية (حماية الجلسة أثناء النشر)`);
+  clearTimeout(waStartTimer);
+  waStartTimer = setTimeout(() => {
+    if (!isLeader || shuttingDown) return;
+    whatsapp.start({ onMessage: (raw, desc) => worker.onWhatsAppMessage(raw, desc) }).catch((err) => log.error('تعذر بدء واتساب', err));
+  }, wait);
 }
 
 async function loseLeadership() {
   isLeader = false;
+  clearTimeout(waStartTimer);
   log.warn('فقدت هذه النسخة القفل — إيقاف واتساب والمعالج');
   worker.stop();
   await whatsapp.stop();
@@ -60,6 +70,7 @@ async function shutdown(signal) {
   log.info(`إيقاف (${signal})`);
   clearInterval(leaseTimer);
   clearInterval(heartbeatTimer);
+  clearTimeout(waStartTimer);
   worker.stop();
   await whatsapp.stop().catch(() => {});
   if (isLeader) await repo.releaseLease(config.instanceId).catch(() => {});
