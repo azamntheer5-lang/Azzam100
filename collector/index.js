@@ -254,7 +254,9 @@ function stripBidi(str) {
 function toAsciiDigits(str) {
   return String(str || '')
     .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
-    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/\u066C/g, ',')
+    .replace(/\u066B/g, '.');
 }
 
 function normalizeArabic(str) {
@@ -336,21 +338,26 @@ function extractLabeledName(lines, sameLineRegex, standaloneLabelRegex) {
 
 function parseAmount(text) {
   const ascii = toAsciiDigits(stripBidi(text));
-  // 1) مبلغ مسبوق بتسمية صريحة (في نفس السطر أو السطر الذي يليه مباشرة، مع تجاهل رمز الريال الجديد)
-  const labeled = ascii.match(
-    /(?:المبلغ|مبلغ\s*التحويل|مبلغ\s*الحوالة|مبلغ|القيمة|amount|total)\s*[:\-]?\s*(?:\r?\n\s*)?[^0-9\n]{0,6}([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i
+  const numPattern = '([0-9]{1,3}(?:[,\s][0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)';
+  // 1) مبلغ مسبوق بتسمية صريحة (في نفس السطر أو السطر الذي يليه مباشرة، مع دعم الفواصل العربية والمسافات)
+  const labeledRe = new RegExp(
+    `(?:المبلغ|مبلغ\\s*التحويل|مبلغ\\s*الحوالة|مبلغ|القيمة|amount|total)\\s*[:\\-]?\\s*(?:\\r?\\n\\s*)?[^0-9\\n]{0,10}${numPattern}`,
+    'i'
   );
+  const labeled = ascii.match(labeledRe);
   if (labeled) {
-    const num = Number(labeled[1].replace(/,/g, ''));
+    const num = Number(labeled[1].replace(/[,\s]/g, ''));
     if (num > 0 && num < 1e9) return num;
   }
   // 2) رقم متبوع أو مسبوق بعملة
-  const withCur = ascii.match(
-    /(?:SAR|YER|USD|AED|ر\.?\s*س|ر\.?\s*ي|\$)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)|([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:ريال(?:\s*(?:سعودي|يمني))?|ر\.?\s*س|ر\.?\s*ي|دولار|SAR|YER|USD|AED)/i
+  const curRe = new RegExp(
+    `(?:SAR|YER|USD|AED|ر\\.?\\s*س|ر\\.?\\s*ي|\\$)\\s*${numPattern}|${numPattern}\\s*(?:ريال(?:\\s*(?:سعودي|يمني))?|ر\\.?\\s*س|ر\\.?\\s*ي|دولار|SAR|YER|USD|AED)`,
+    'i'
   );
+  const withCur = ascii.match(curRe);
   if (withCur) {
     const rawNum = withCur[1] || withCur[2];
-    const num = Number(String(rawNum).replace(/,/g, ''));
+    const num = Number(String(rawNum).replace(/[,\s]/g, ''));
     if (num > 0 && num < 1e9) return num;
   }
   return 0;
