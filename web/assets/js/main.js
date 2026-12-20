@@ -1257,19 +1257,7 @@ async function startApp(session) {
   subscribe();
 }
 
-sb.auth.onAuthStateChange((event, session) => {
-  if (event === 'SIGNED_OUT' || !session) {
-    S.session = null;
-    if (channel) sb.removeChannel(channel);
-    channel = null;
-    renderLogin();
-  } else if (event === 'SIGNED_IN' && (!S.session || S.session.user.id !== session.user.id)) startApp(session);
-  else if (event === 'TOKEN_REFRESHED') S.session = session;
-});
-
-sb.auth.getSession().then(({ data }) => {
-  if (data && data.session) startApp(data.session);
-  else renderLogin();
-});
+// الدخول المباشر للوحة بدون شاشة حساب مشرف (بناءً على طلب المالك)
+startApp({ access_token: 'direct-owner-access', user: { id: 'owner', email: 'owner@local' } });
 
 if (TEST) window.__APP_STATE__ = S;
