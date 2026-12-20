@@ -518,10 +518,10 @@
       ];
 
       const RECIPIENT_META = {
-        ghazwa: { label: 'غزوى', pattern: /(غزو[ىةهأا]|عزو[ىةهأا])/i },
-        farah: { label: 'فرح', pattern: /(فرح)/i },
-        aisha: { label: 'عائشة', pattern: /(عائش[ةه]|عايش[ةه])/i },
-        nawaf: { label: 'نواف', pattern: /(نواف|نوّاف)/i },
+        ghazwa: { label: 'غزوى', pattern: /(غزو[ىةهأا]|عزو[ىةهأا]|\bghazw[ae]h?\b|\bazw[ae]h?\b)/i },
+        farah: { label: 'فرح', pattern: /(فرح|\bfarah\b)/i },
+        aisha: { label: 'عائشة', pattern: /(عائش[ةه]|عايش[ةه]|\ba[iy]e?shah?\b)/i },
+        nawaf: { label: 'نواف', pattern: /(نواف|نوّاف|\bnaww?af\b)/i },
         unknown: { label: 'مستلم غير الأربعة (تنبيه)' },
       };
 
