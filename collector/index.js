@@ -30,6 +30,39 @@ try {
   Tesseract = null;
 }
 
+let sharp = null;
+try {
+  sharp = require('sharp');
+} catch (_) {
+  sharp = null;
+}
+
+// معالجة بصرية احترافية للصورة قبل OCR: عكس الوضع الداكن تلقائيًا + تكبير + رفع التباين + زيادة الحدة
+async function preprocessImageForOcr(buffer) {
+  if (!sharp || !buffer) return buffer;
+  try {
+    const img = sharp(buffer).rotate();
+    const meta = await img.metadata();
+    const statsInfo = await img.clone().greyscale().stats();
+    const meanBrightness = statsInfo?.channels?.[0]?.mean ?? 200;
+
+    let pipeline = img.greyscale();
+    // إذا كانت الصورة بالوضع الليلي (خلفية داكنة)، نعكسها لتصبح نصًا أسود على خلفية بيضاء
+    if (meanBrightness < 120) {
+      pipeline = pipeline.negate({ alpha: false });
+    }
+    // تكبير لقطات شاشة الجوال الصغيرة لرفع دقة الأرقام والنقاط العربية
+    if (meta.width && meta.width < 1500) {
+      const targetWidth = Math.min(1800, Math.round(meta.width * 2));
+      pipeline = pipeline.resize({ width: targetWidth, kernel: sharp.kernel.lanczos3 });
+    }
+    return await pipeline.normalize().sharpen({ sigma: 1.1 }).png().toBuffer();
+  } catch (err) {
+    console.error('[Image Preprocess] fallback to raw buffer:', err.message);
+    return buffer;
+  }
+}
+
 // طابور تسلسلي للـ OCR المحلي حتى لا يستهلك ذاكرة Render عند وصول عدة صور معًا
 let ocrQueue = Promise.resolve();
 function runLocalImageOcr(buffer) {
@@ -37,11 +70,16 @@ function runLocalImageOcr(buffer) {
     if (!Tesseract || !buffer) return '';
     let worker = null;
     try {
+      const preparedBuffer = await preprocessImageForOcr(buffer);
       worker = await Tesseract.createWorker(['ara', 'eng'], 1, {
         cachePath: '/tmp/tesseract-cache',
         logger: () => {},
       });
-      const { data } = await worker.recognize(buffer);
+      await worker.setParameters({
+        tessedit_pageseg_mode: '6',
+        preserve_interword_spaces: '1',
+      });
+      const { data } = await worker.recognize(preparedBuffer);
       return (data?.text || '').trim();
     } catch (err) {
       console.error('[OCR المحلي] تعذرت قراءة الصورة:', err.message);
@@ -310,14 +348,6 @@ function detectBank(text) {
 function extractLabeledName(lines, sameLineRegex, standaloneLabelRegex) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const m = line.match(sameLineRegex);
-    if (m && m[1]) {
-      const cleaned = m[1]
-        .replace(/\(.*?\)/g, '')
-        .replace(/\b\d{6,}\b/g, '')
-        .trim();
-      if (cleaned.length >= 3 && cleaned.length <= 70 && !/[\uFB50-\uFDFF\uFE70-\uFEFFٮڡ?!$]/.test(cleaned)) return cleaned;
-    }
     if (standaloneLabelRegex && standaloneLabelRegex.test(line) && i + 1 < lines.length) {
       const nextLine = lines[i + 1]
         .replace(/\(.*?\)/g, '')
@@ -327,10 +357,18 @@ function extractLabeledName(lines, sameLineRegex, standaloneLabelRegex) {
         nextLine.length >= 3 &&
         nextLine.length <= 70 &&
         !/[\uFB50-\uFDFF\uFE70-\uFEFFٮڡ?!$]/.test(nextLine) &&
-        !/^(?:SA\d{6,}|\d{4,}|المبلغ|البنك|الآيبان|الايبان|التاريخ|الوقت|إلى|الى|من)$/i.test(nextLine)
+        !/^(?:SA\d{6,}|\d{4,}|المبلغ|البنك|الآيبان|الايبان|التاريخ|الوقت|إلى|الى|من|amount|bank|iban|date|time|to|from)$/i.test(nextLine)
       ) {
         return nextLine;
       }
+    }
+    const m = line.match(sameLineRegex);
+    if (m && m[1]) {
+      const cleaned = m[1]
+        .replace(/\(.*?\)/g, '')
+        .replace(/\b\d{6,}\b/g, '')
+        .trim();
+      if (cleaned.length >= 3 && cleaned.length <= 70 && !/[\uFB50-\uFDFF\uFE70-\uFEFFٮڡ?!$]/.test(cleaned)) return cleaned;
     }
   }
   return '';
@@ -338,46 +376,78 @@ function extractLabeledName(lines, sameLineRegex, standaloneLabelRegex) {
 
 function parseAmount(text) {
   const ascii = toAsciiDigits(stripBidi(text));
-  // 1) مبلغ مسبوق بتسمية صريحة (في نفس السطر أو السطر الذي يليه مباشرة، مع دعم الفواصل والمسافات)
-  const labeled = ascii.match(
-    /(?:المبلغ|مبلغ\s*التحويل|مبلغ\s*الحوالة|مبلغ|القيمة|amount|total)\s*[:\-]?\s*(?:\r?\n\s*)?[^0-9\n]{0,10}(\d{1,3}(?:[, ]\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/i
+  // استبعاد أسطر الرسوم والضريبة حتى لا يُلتقط مبلغ الرسوم بدل مبلغ الحوالة
+  const withoutFees = ascii
+    .split(/\r?\n/)
+    .filter((l) => !/^\s*(?:رسوم|الرسوم|ضريبة|الضريبة|عمولة|fee|fees|vat|tax|charges?)\b/i.test(l))
+    .join('\n');
+
+  // 1) مبلغ مسبوق بتسمية صريحة (عربي أو إنجليزي، في نفس السطر أو السطر التالي مباشرة)
+  const labeled = withoutFees.match(
+    /(?:المبلغ|مبلغ\s*التحويل|مبلغ\s*الحوالة|مبلغ|القيمة|transfer\s*amount|total\s*amount|amount\s*paid|amount|total)\s*[:\-]?\s*(?:\r?\n\s*)?[^0-9\n]{0,12}(\d{1,3}(?:[, ]\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/i
   );
   if (labeled) {
     const num = Number(labeled[1].replace(/[, ]/g, ''));
-    if (num > 0 && num < 1e9) return num;
+    if (num > 0 && num < 1e8) return num;
   }
-  // 2) رقم متبوع أو مسبوق بعملة
-  const withCur = ascii.match(
+  // 2) رقم متبوع أو مسبوق بعملة (عربي أو إنجليزي)
+  const withCur = withoutFees.match(
     /(?:SAR|YER|USD|AED|ر\.?\s*س|ر\.?\s*ي|\$)\s*(\d{1,3}(?:[, ]\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)|(\d{1,3}(?:[, ]\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s*(?:ريال(?:\s*(?:سعودي|يمني))?|ر\.?\s*س|ر\.?\s*ي|دولار|SAR|YER|USD|AED)/i
   );
   if (withCur) {
     const rawNum = withCur[1] || withCur[2];
     const num = Number(String(rawNum).replace(/[, ]/g, ''));
-    if (num > 0 && num < 1e9) return num;
+    if (num > 0 && num < 1e8) return num;
   }
   return 0;
 }
 
+const EN_MONTHS = {
+  jan: '01', january: '01',
+  feb: '02', february: '02',
+  mar: '03', march: '03',
+  apr: '04', april: '04',
+  may: '05',
+  jun: '06', june: '06',
+  jul: '07', july: '07',
+  aug: '08', august: '08',
+  sep: '09', sept: '09', september: '09',
+  oct: '10', october: '10',
+  nov: '11', november: '11',
+  dec: '12', december: '12',
+};
+
 function parseDate(text) {
   const ascii = toAsciiDigits(stripBidi(text));
-  // 4-digit year: YYYY-MM-DD or YYYY/MM/DD
+  // 1) YYYY-MM-DD or YYYY/MM/DD
   const ymd = ascii.match(/\b(20\d{2})[\/\-](0?[1-9]|1[0-2])[\/\-](0?[1-9]|[12]\d|3[01])\b/);
   if (ymd) {
     return `${ymd[1]}-${String(ymd[2]).padStart(2, '0')}-${String(ymd[3]).padStart(2, '0')}`;
   }
-  // 4-digit year: DD-MM-YYYY or DD/MM/YYYY
+  // 2) DD-MM-YYYY or DD/MM/YYYY
   const dmy = ascii.match(/\b(0?[1-9]|[12]\d|3[01])[\/\-](0?[1-9]|1[0-2])[\/\-](20\d{2})\b/);
   if (dmy) {
     return `${dmy[3]}-${String(dmy[2]).padStart(2, '0')}-${String(dmy[1]).padStart(2, '0')}`;
   }
-  // 2-digit year: YY-MM-DD (e.g. 26-10-30) or DD-MM-YY (e.g. 30-10-26)
+  // 3) English month name: "19 Dec 2026" or "19 December 2026"
+  const dMonY = ascii.match(/\b(0?[1-9]|[12]\d|3[01])[\s\-,]+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[\s\-,]+(20\d{2})\b/i);
+  if (dMonY) {
+    const mon = EN_MONTHS[dMonY[2].toLowerCase()];
+    if (mon) return `${dMonY[3]}-${mon}-${String(dMonY[1]).padStart(2, '0')}`;
+  }
+  // 4) English month name: "Dec 19, 2026"
+  const monDY = ascii.match(/\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(0?[1-9]|[12]\d|3[01])[\s,]+(20\d{2})\b/i);
+  if (monDY) {
+    const mon = EN_MONTHS[monDY[1].toLowerCase()];
+    if (mon) return `${monDY[3]}-${mon}-${String(monDY[2]).padStart(2, '0')}`;
+  }
+  // 5) 2-digit year: DD-MM-YY (30-10-26) or YY-MM-DD
   const shortDate = ascii.match(/\b(\d{2})[\/\-](\d{2})[\/\-](\d{2})\b/);
   if (shortDate) {
     const a = Number(shortDate[1]);
     const b = Number(shortDate[2]);
     const c = Number(shortDate[3]);
     if (b >= 1 && b <= 12) {
-      // الأولوية لصيغة اليوم-الشهر-السنة (DD-MM-YY مثل 30-10-26) الشائعة في رسائل البنوك العربية
       if (c >= 20 && c <= 29 && a >= 1 && a <= 31) {
         return `20${String(c).padStart(2, '0')}-${String(b).padStart(2, '0')}-${String(a).padStart(2, '0')}`;
       }
@@ -409,13 +479,13 @@ function parseReceiptLocally(rawText) {
   const currency = detectCurrency(clean, bank_name);
   const sender_name = extractLabeledName(
     lines,
-    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من\s*حساب|من|sender|from)(?:\s*[:\-]\s*|\s+)(?!\*?\d{3,})(.+)$/i,
-    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من|sender|from)\s*[:\-]?$/i
+    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من\s*حساب|من|sender\s*name|remitter\s*name|from\s*account|sender|remitter|payer|paid\s*by|from)(?:\s*[:\-]\s*|\s+)(?!\*?\d{3,}|SA\d{4,})(.+)$/i,
+    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من\s*حساب|من|sender\s*name|remitter\s*name|sender|remitter|payer|from)\s*[:\-]?$/i
   );
   const receiver_name = extractLabeledName(
     lines,
-    /^(?:(?:اسم\s*)?(?:المستلم|المستفيد|إلى|الى|لصالح|receiver|beneficiary|to)(?:\s*[:\-]\s*|\s+)|لـ\s*|ل\s+)(?!حساب|رقم|\*?\d{3,})(.+)$/i,
-    /^(?:اسم\s*)?(?:المستلم|المستفيد|إلى|الى|لصالح|receiver|beneficiary|to)\s*[:\-]?$/i
+    /^(?:(?:اسم\s*)?(?:المستلم|المستفيد|إلى|الى|لصالح|beneficiary\s*name|receiver\s*name|recipient\s*name|pay\s*to|beneficiary|receiver|recipient|to)(?:\s*[:\-]\s*|\s+)|لـ\s*|ل\s+)(?!حساب|رقم|\*?\d{3,}|SA\d{4,})(.+)$/i,
+    /^(?:اسم\s*)?(?:المستلم|المستفيد|إلى|الى|لصالح|beneficiary\s*name|receiver\s*name|recipient\s*name|beneficiary|receiver|recipient|to)\s*[:\-]?$/i
   );
   const receipt_date = parseDate(clean);
   const receipt_time = parseTime(clean);
@@ -446,9 +516,14 @@ function parseReceiptLocally(rawText) {
 // =========================================================================
 // محرك التفريغ الذكي (OpenRouter / Gemini) مع إعادة المحاولة التلقائية
 // =========================================================================
-const EXTRACTION_PROMPT = `أنت نظام متخصص في تفريغ إيصالات التحويلات البنكية والصرافات (بالعربية والإنجليزية).
+const EXTRACTION_PROMPT = `أنت نظام محاسبي متخصص في تفريغ إيصالات التحويلات البنكية والصرافات باللغتين العربية والإنجليزية بدقة 100%.
 افحص المحتوى المرفق (صورة أو ملف PDF أو نص) وحدّد بدقة هل هو إيصال تحويل/دفع مالي فعلي أم لا (is_receipt).
-أعد كائن JSON فقط بدون أي نص خارجي أو علامات markdown، يحتوي المفاتيح التالية بالضبط:
+قواعد صارمة:
+1. تجاهل الرسوم (Fees / VAT / رسوم) واستخرج مبلغ الحوالة الأساسي فقط في amount_numeric.
+2. رمز الريال السعودي الجديد الملاصق للأرقام في إيصالات البنوك السعودية (مثل الراجحي وبرق وSTC Pay والإنماء والأهلي) يعني عملة "ر.س" وليس دولارًا.
+3. انسخ اسم المرسل والمستلم كما وردا بالضبط (بالعربية أو الإنجليزية) بدون ترجمة أو اختصار.
+4. حوّل التاريخ دائمًا إلى صيغة YYYY-MM-DD إن أمكن.
+5. أعد كائن JSON فقط بدون أي نص خارجي أو علامات markdown، يحتوي المفاتيح التالية بالضبط:
 {
   "is_receipt": true أو false,
   "sender_name": "اسم المرسل / المحوّل أو نص فارغ",
@@ -456,9 +531,9 @@ const EXTRACTION_PROMPT = `أنت نظام متخصص في تفريغ إيصال
   "amount_numeric": رقم عشري فقط بدون فواصل أو عملة (مثال 1250.5),
   "currency": "العملة مختصرة مثل ر.س أو ر.ي أو دولار",
   "amount_display": "المبلغ مع العملة للعرض مثل 1,250 ر.س",
-  "receipt_date": "تاريخ الإيصال ويفضّل YYYY-MM-DD",
-  "receipt_time": "وقت الإيصال كما ورد مثل 10:24 ص",
-  "bank_name": "اسم البنك أو الصرافة مثل مصرف الراجحي أو مصرف الإنماء أو بنك الكريمي"
+  "receipt_date": "تاريخ الإيصال بصيغة YYYY-MM-DD",
+  "receipt_time": "وقت الإيصال كما ورد مثل 10:24 ص أو 09:43 PM",
+  "bank_name": "اسم البنك أو الصرافة بالعربية إن أمكن مثل مصرف الراجحي أو مصرف الإنماء أو البنك الأهلي السعودي أو بنك الكريمي أو برق (barq)"
 }`;
 
 function parseJsonResponse(rawText) {
