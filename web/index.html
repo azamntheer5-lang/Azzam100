@@ -560,6 +560,7 @@
         activeRecipient: 'ghazwa',
         alertedUnknownIds: new Set(),
         filters: { search: '', type: 'all', bank: 'all' },
+        visibleLimit: 30,
         pendingResetPeriod: null,
         previewOpenedAt: 0,
       };
@@ -945,7 +946,9 @@
           return;
         }
 
-        el.receiptsContainer.innerHTML = list
+        const visibleList = list.slice(0, state.visibleLimit);
+        const remainingCount = Math.max(0, list.length - visibleList.length);
+        const cardsHtml = visibleList
           .map((r) => {
             const amountText =
               r.amount_display ||
@@ -1015,6 +1018,24 @@
             `;
           })
           .join('');
+
+        const loadMoreHtml =
+          remainingCount > 0
+            ? `<div class="pt-2 text-center">
+                <button type="button" id="btnLoadMoreReceipts" class="px-5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold bg-slate-900 text-white hover:bg-slate-800 transition shadow-sm">
+                  عرض 30 إيصال إضافي (متبقي ${remainingCount})
+                </button>
+              </div>`
+            : '';
+
+        el.receiptsContainer.innerHTML = cardsHtml + loadMoreHtml;
+        const loadMoreBtn = document.getElementById('btnLoadMoreReceipts');
+        if (loadMoreBtn) {
+          loadMoreBtn.addEventListener('click', () => {
+            state.visibleLimit += 30;
+            renderReceiptsList();
+          });
+        }
 
         if (window.lucide) window.lucide.createIcons();
       }
@@ -1149,17 +1170,48 @@
             state.supabaseClient.removeChannel(state.realtimeChannel);
           }
           const client = window.supabase.createClient(url, key);
-          const [{ data: receiptsData, error: rErr }, { data: resetsData, error: cErr }] =
-            await Promise.all([
-              client
+
+          async function fetchAllReceiptsPaginated(sbClient) {
+            const all = [];
+            const chunkSize = 1000;
+            const maxRows = 20000;
+            for (let from = 0; from < maxRows; from += chunkSize) {
+              const { data, error } = await sbClient
                 .from('receipts')
                 .select('*')
                 .order('created_at', { ascending: false })
-                .limit(500),
-              client.from('counter_resets').select('*'),
-            ]);
+                .range(from, from + chunkSize - 1);
+              if (error) throw error;
+              if (!data || !data.length) break;
+              all.push(...data);
+              if (data.length < chunkSize) break;
+            }
+            return all;
+          }
 
-          if (rErr) throw rErr;
+          async function syncCloudResets() {
+            try {
+              const base = (
+                (document.getElementById('collectorUrlInput')?.value || '').trim() ||
+                'https://whatsapp-receipts-collector.onrender.com'
+              ).replace(/\/+$/, '');
+              const res = await fetch(`${base}/api/resets`, { cache: 'no-store' });
+              if (res.ok) {
+                const payload = await res.json();
+                if (payload?.ok && payload.resets && typeof payload.resets === 'object') {
+                  state.recipientResets = { ...state.recipientResets, ...payload.resets };
+                  try {
+                    localStorage.setItem('per_recipient_resets_v1', JSON.stringify(state.recipientResets));
+                  } catch (_) {}
+                }
+              }
+            } catch (_) {}
+          }
+
+          const [receiptsData, { data: resetsData, error: cErr }] = await Promise.all([
+            fetchAllReceiptsPaginated(client),
+            client.from('counter_resets').select('*'),
+          ]);
           if (cErr) throw cErr;
 
           state.supabaseClient = client;
@@ -1174,6 +1226,7 @@
               state.resets[row.period_key] = row.reset_at;
             }
           });
+          await syncCloudResets();
 
           try {
             localStorage.setItem('sb_receipts_url', url);
@@ -1183,22 +1236,22 @@
           el.connectionDot.className = 'inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0';
           el.connectionLabel.textContent = 'متصل بـ Supabase — تحديث تلقائي مباشر';
 
+          let realtimeDebounce = null;
           state.realtimeChannel = client
             .channel('receipts-live')
             .on(
               'postgres_changes',
               { event: '*', schema: 'public', table: 'receipts' },
-              async () => {
-                const { data } = await client
-                  .from('receipts')
-                  .select('*')
-                  .order('created_at', { ascending: false })
-                  .limit(500);
-                if (data) {
-                  state.receipts = data;
-                  renderAll();
-                  showToast('تم تحديث الإيصالات والإجماليات تلقائيًا');
-                }
+              () => {
+                if (realtimeDebounce) clearTimeout(realtimeDebounce);
+                realtimeDebounce = setTimeout(async () => {
+                  try {
+                    const data = await fetchAllReceiptsPaginated(client);
+                    state.receipts = data;
+                    renderAll();
+                    showToast('تم تحديث الإيصالات والإجماليات تلقائيًا');
+                  } catch (_) {}
+                }, 400);
               }
             )
             .on(
@@ -1233,10 +1286,29 @@
         try {
           localStorage.setItem('per_recipient_resets_v1', JSON.stringify(state.recipientResets));
         } catch (_) {}
+        let syncedCloud = false;
+        if (state.mode === 'supabase') {
+          try {
+            const base = (
+              (document.getElementById('collectorUrlInput')?.value || '').trim() ||
+              'https://whatsapp-receipts-collector.onrender.com'
+            ).replace(/\/+$/, '');
+            const res = await fetch(`${base}/api/resets`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ key, reset_at: nowIso }),
+            });
+            if (res.ok) syncedCloud = true;
+          } catch (_) {}
+        }
         renderSummaryCards();
         const names = { daily: 'اليومي', weekly: 'الأسبوعي', monthly: 'الشهري' };
         const recLabel = RECIPIENT_META[state.activeRecipient]?.label || '';
-        showToast(`تم تصفير الإجمالي ${names[period]} لقسم ${recLabel} بنجاح`);
+        showToast(
+          syncedCloud
+            ? `تم تصفير الإجمالي ${names[period]} لقسم ${recLabel} ومزامنته سحابيًا`
+            : `تم تصفير الإجمالي ${names[period]} لقسم ${recLabel} بنجاح`
+        );
       }
 
       let simCounter = 1;
@@ -1341,6 +1413,7 @@
         if (!btn) return;
         state.activeRecipient = btn.dataset.recipient;
         state.filters.bank = 'all';
+        state.visibleLimit = 30;
         renderAll();
       });
 
