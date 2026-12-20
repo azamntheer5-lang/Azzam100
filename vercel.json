@@ -1,5 +1,23 @@
 {
-  "rewrites": [
-    { "source": "/", "destination": "/web/index.html" }
+  "rewrites": [{ "source": "/", "destination": "/web/index.html" }],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https://ieejllsbbvfubgullkal.supabase.co; font-src 'self'; connect-src 'self' https://ieejllsbbvfubgullkal.supabase.co wss://ieejllsbbvfubgullkal.supabase.co https://whatsapp-receipts-collector.onrender.com; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Referrer-Policy", "value": "no-referrer" },
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" }
+      ]
+    },
+    {
+      "source": "/web/assets/(fonts|vendor)/(.*)",
+      "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }]
+    },
+    {
+      "source": "/colab/(.*)",
+      "headers": [{ "key": "X-Robots-Tag", "value": "noindex" }]
+    }
   ]
 }

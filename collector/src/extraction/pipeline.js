@@ -73,6 +73,19 @@ async function ocrImageVariants(buffer, ctx, { label = 'image', page = 1 } = {})
     const nameClean = !rn || (rn.evidence[0] && !/[A-Za-z]/.test(rn.evidence[0]));
     if (got >= 3 && r.meanConfidence >= 70 && nameClean) break; // جودة كافية — لا داعي لبقية النسخ
   }
+  // بعض التصاميم تجعل Tesseract (PSM 3) يتجاهل عمود التسميات الفاتحة: نعيد القراءة كسطور كاملة (PSM 6)
+  const top = [...results].sort((a, b) => b.score - a.score)[0];
+  const labelCount = (x) => (x && x.probe ? Object.keys(x.probe.byField || {}).length : 0);
+  const hasParty = (x) => x && x.probe && ['recipient_name', 'recipient_account', 'recipient_iban', 'recipient_account_last4'].some((f) => x.probe.cands.has(f));
+  if (top && (labelCount(top) < 3 || !hasParty(top)) && Date.now() - ctx.started < ctx.limits.timeBudgetMs) {
+    const base = results.find((x) => x.variant === 'standard') || results[0];
+    const r = await ocr.recognize(base.buffer, { psm: '6' });
+    const segs = r.segments.map((s) => ({ ...s, page }));
+    const probe = parseStructured(segs, { referenceDate: ctx.referenceDate, srcTag: `ocr:${base.variant}_lines` });
+    const got = ['amount', 'recipient_name', 'recipient_account_last4', 'recipient_iban', 'recipient_account'].filter((f) => probe.cands.has(f)).length;
+    ctx.timings[`ocr_${label}_${base.variant}_psm6`] = r.ms;
+    results.push({ variant: `${base.variant}_psm6`, ocr: r, segments: segs, buffer: base.buffer, probe, score: got + r.meanConfidence / 100 + 0.01 * Object.keys(probe.byField || {}).length });
+  }
   // صورة مقلوبة أو مدارة 90°: ثقة منخفضة جدًا في كل النسخ
   const best = results.sort((a, b) => b.score - a.score)[0];
   if (best && best.ocr.meanConfidence < 40 && best.score < 1.5 && Date.now() - ctx.started < ctx.limits.timeBudgetMs) {

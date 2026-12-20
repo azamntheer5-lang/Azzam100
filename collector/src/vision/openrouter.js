@@ -54,7 +54,7 @@ const PROMPT = `أنت مدقق إيصالات تحويلات بنكية سعو�
 function getConfig() {
   return {
     apiKey: (process.env.OPENROUTER_API_KEY || '').trim(),
-    model: (process.env.VISION_MODEL || 'google/gemini-3.8-flash').trim(),
+    model: (process.env.VISION_MODEL || '').trim(),
     fallbackModel: (process.env.VISION_FALLBACK_MODEL || '').trim(),
     mode: MODES.includes((process.env.EXTRACTION_MODE || '').toUpperCase()) ? process.env.EXTRACTION_MODE.toUpperCase() : 'AUTO',
     timeoutMs: Number(process.env.VISION_TIMEOUT_MS || 45000),
@@ -64,7 +64,8 @@ function getConfig() {
 // الوضع الفعلي: بدون مفتاح أو بدون موافقة صريحة = محلي فقط دائمًا
 function effectiveMode(consent) {
   const cfg = getConfig();
-  if (!cfg.apiKey || !consent) return 'LOCAL_ONLY';
+  // لا نفترض اسم نموذج: يجب تحديده صراحة في VISION_MODEL
+  if (!cfg.apiKey || !cfg.model || !consent) return 'LOCAL_ONLY';
   if (cfg.mode === 'AUTO') return 'HYBRID';
   return cfg.mode;
 }
@@ -223,7 +224,7 @@ function createVisionHook({ consent, onUsage } = {}) {
   return {
     mode,
     async maybeRun({ kind, buffer, text, mime, resolved }) {
-      if (mode === 'LOCAL_ONLY') return { used: false, mode, reason: cfg.apiKey ? 'consent_disabled' : 'no_api_key' };
+      if (mode === 'LOCAL_ONLY') return { used: false, mode, reason: !cfg.apiKey ? 'no_api_key' : !cfg.model ? 'no_model' : 'consent_disabled' };
       const needs = uncertainFields(resolved);
       if (mode === 'HYBRID' && !needs.length) return { used: false, mode, reason: 'local_confident' };
       const images = [];

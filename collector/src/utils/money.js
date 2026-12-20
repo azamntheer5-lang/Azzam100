@@ -128,6 +128,10 @@ function findAmountsInLine(line) {
     if (!normalized) continue;
     const digitsOnly = raw.replace(/\D/g, '');
     const curNear = detectCurrencyCode(`${before.slice(-6)} ${after.slice(0, 8)}`);
+    // أرقام الحسابات والمراجع الطويلة ليست مبالغ (أكثر من 9 أرقام صحيحة بلا فواصل آلاف)
+    const intDigits = raw.split(/[.\u066B]/)[0].replace(/\D/g, '');
+    if (intDigits.length > 9 && !/[,\u066C]\d{3}/.test(raw)) continue;
+    if (/^0\d{3,}/.test(raw) && !curNear) continue; // يبدأ بصفر: رقم حساب لا مبلغ
     out.push({
       raw,
       value: normalized,
