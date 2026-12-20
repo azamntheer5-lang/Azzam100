@@ -837,6 +837,62 @@ if (require.main === module) {
       return;
     }
 
+    if (urlPath === '/api/resets' && req.method === 'GET') {
+      try {
+        let resets = {};
+        if (supabase) {
+          const { data } = await supabase
+            .from('whatsapp_auth')
+            .select('data')
+            .eq('id', 'recipient_resets')
+            .maybeSingle();
+          if (data?.data && typeof data.data === 'object') resets = data.data;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, resets }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (urlPath === '/api/resets' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const key = String(body.key || '').trim();
+        const resetAt = String(body.reset_at || new Date().toISOString()).trim();
+        if (!/^(ghazwa|farah|aisha|nawaf|unknown)_(daily|weekly|monthly)$/.test(key)) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'invalid_reset_key' }));
+          return;
+        }
+        let resets = {};
+        if (supabase) {
+          const { data } = await supabase
+            .from('whatsapp_auth')
+            .select('data')
+            .eq('id', 'recipient_resets')
+            .maybeSingle();
+          if (data?.data && typeof data.data === 'object') resets = { ...data.data };
+          resets[key] = resetAt;
+          const { error } = await supabase.from('whatsapp_auth').upsert(
+            { id: 'recipient_resets', data: resets, updated_at: new Date().toISOString() },
+            { onConflict: 'id' }
+          );
+          if (error) throw error;
+        } else {
+          resets[key] = resetAt;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, resets }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
     if (urlPath === '/api/select-group' && req.method === 'POST') {
       const body = await readJsonBody(req);
       const gid = String(body.group_jid || '').trim();
