@@ -326,13 +326,13 @@ function passesTextPreFilter(rawText) {
 
 function detectCurrency(text, bankName = '') {
   const norm = normalizeArabic(text).toLowerCase();
-  // الأولوية للريال السعودي واليمني قبل الدولار، وتجنّب أي رمز $ عابر داخل ملفات PDF
-  if (/(ريال\s*سعودي|ر\.?\s*س\b|\bsar\b|سعودي)/.test(norm)) return 'ر.س';
-  if (/(ريال\s*يمني|ر\.?\s*ي\b|\byer\b|يمني)/.test(norm)) return 'ر.ي';
-  if (/(درهم|\baed\b)/.test(norm)) return 'د.إ';
-  if (/(دولار|\busd\b|\$\s*\d|\d\s*\$)/.test(norm)) return 'دولار';
-  if (/(ريال)/.test(norm)) return 'ر.س';
-  if (/(الراجحي|الإنماء|الأهلي|البلاد|الرياض|السعودي|stc|urpay)/i.test(bankName)) return 'ر.س';
+  // الأولوية للعملة الصريحة (بدون  مع الأحرف العربية لأن  لا يدعم العربية في JS)
+  if (/(?:ريال\s*يمني|(?:^|[\s0-9.,])ر\.\s*ي(?:$|[\s.,،:؛\-])|\byer\b|يمني)/.test(norm)) return 'ر.ي';
+  if (/(?:ريال\s*سعودي|(?:^|[\s0-9.,])ر\.\s*س(?:$|[\s.,،:؛\-])|\bsar\b)/.test(norm)) return 'ر.س';
+  if (/(?:درهم|(?:^|[\s0-9.,])د\.\s*ا(?:$|[\s.,،:؛\-])|\baed\b)/.test(norm)) return 'د.إ';
+  if (/(?:دولار|\busd\b|\$\s*\d|\d\s*\$)/.test(norm)) return 'دولار';
+  if (/(?:ريال)/.test(norm)) return 'ر.س';
+  if (/(?:الراجحي|الإنماء|الأهلي|البلاد|الرياض|السعودي|stc|urpay)/i.test(bankName)) return 'ر.س';
   return 'ر.س';
 }
 
@@ -479,8 +479,8 @@ function parseReceiptLocally(rawText) {
   const currency = detectCurrency(clean, bank_name);
   const sender_name = extractLabeledName(
     lines,
-    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من\s*حساب|من|sender\s*name|remitter\s*name|from\s*account|sender|remitter|payer|paid\s*by|from)(?:\s*[:\-]\s*|\s+)(?!\*?\d{3,}|SA\d{4,})(.+)$/i,
-    /^(?:اسم\s*)?(?:المرسل|المحو[لّ]|من\s*حساب|من|sender\s*name|remitter\s*name|sender|remitter|payer|from)\s*[:\-]?$/i
+    /^(?:اسم\s*)?(?:المرسل|المحو\u0651?ل\u0651?|من\s*حساب|من|sender\s*name|remitter\s*name|from\s*account|sender|remitter|payer|paid\s*by|from)(?:\s*[:\-]\s*|\s+)(?!\*?\d{3,}|SA\d{4,})(.+)$/i,
+    /^(?:اسم\s*)?(?:المرسل|المحو\u0651?ل\u0651?|من\s*حساب|من|sender\s*name|remitter\s*name|sender|remitter|payer|from)\s*[:\-]?$/i
   );
   const receiver_name = extractLabeledName(
     lines,
