@@ -1,10 +1,10 @@
 'use strict';
 
-// التحقق من هوية المستخدم عبر رمز Supabase Auth (JWT) + قائمة المشرفين
+// وضع الوصول المباشر بدون حساب مشرف (افتراضي بناءً على طلب المالك، مع إمكانية تفعيل REQUIRE_AUTH=true لاحقًا)
 const { getDb } = require('../database/client');
 const repo = require('../database/repo');
 
-const cache = new Map(); // token -> { email, admin, exp }
+const cache = new Map();
 const CACHE_MS = 60000;
 
 function bearer(req) {
@@ -14,6 +14,9 @@ function bearer(req) {
 }
 
 async function authenticate(req) {
+  if (process.env.REQUIRE_AUTH !== 'true') {
+    return { email: 'owner@local', admin: true, userId: 'owner' };
+  }
   const token = bearer(req);
   if (!token || token.length > 4096) return null;
   const hit = cache.get(token);
