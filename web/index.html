@@ -527,7 +527,7 @@
 
       function normalizeNameForMatch(s) {
         return String(s || '')
-          .replace(/[\u064B-\u065F\u200E\u200F]/g, '')
+          .replace(/[\u064B-\u065F\u0640\u200E\u200F]/g, '')
           .replace(/[أإآ]/g, 'ا')
           .trim();
       }
@@ -748,7 +748,12 @@
       function syncBankFilterOptions() {
         const current = state.filters.bank;
         const banks = Array.from(
-          new Set(state.receipts.map((r) => (r.bank_name || '').trim()).filter(Boolean))
+          new Set(
+            state.receipts
+              .filter((r) => classifyRecipient(r) === state.activeRecipient)
+              .map((r) => (r.bank_name || '').trim())
+              .filter(Boolean)
+          )
         ).sort();
 
         el.bankFilter.innerHTML =
@@ -1160,6 +1165,9 @@
           state.supabaseClient = client;
           state.mode = 'supabase';
           state.receipts = receiptsData || [];
+          state.alertedUnknownIds = new Set(
+            state.receipts.filter((r) => classifyRecipient(r) === 'unknown').map((r) => String(r.id))
+          );
           state.resets = { daily: null, weekly: null, monthly: null };
           (resetsData || []).forEach((row) => {
             if (row.period_key in state.resets) {
@@ -1332,6 +1340,7 @@
         const btn = e.target.closest('.recipient-tab');
         if (!btn) return;
         state.activeRecipient = btn.dataset.recipient;
+        state.filters.bank = 'all';
         renderAll();
       });
 
