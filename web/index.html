@@ -621,6 +621,25 @@
         toastTimer = setTimeout(() => el.toast.classList.add('hidden'), 3200);
       }
 
+      function playAlertTone() {
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          const ctx = new Ctx();
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(880, ctx.currentTime);
+          osc.frequency.setValueAtTime(660, ctx.currentTime + 0.14);
+          gain.gain.setValueAtTime(0.12, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.35);
+        } catch (_) {}
+      }
+
       function escapeHtml(str) {
         return String(str ?? '')
           .replace(/&/g, '&amp;')
@@ -975,6 +994,17 @@
                       <p class="font-bold text-slate-800">${escapeHtml(r.receipt_time || '—')}</p>
                     </div>
                   </div>
+                  ${
+                    state.activeRecipient === 'unknown'
+                      ? `<div class="pt-2.5 border-t border-rose-200 flex flex-wrap items-center gap-1.5">
+                          <span class="text-[11px] font-extrabold text-rose-700 ml-1">نقل سريع إلى:</span>
+                          <button type="button" data-assign-id="${escapeHtml(r.id)}" data-assign-name="غزوى" class="js-quick-assign px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition">غزوى</button>
+                          <button type="button" data-assign-id="${escapeHtml(r.id)}" data-assign-name="فرح" class="js-quick-assign px-2.5 py-1 rounded-lg text-[11px] font-bold bg-blue-600 text-white hover:bg-blue-700 transition">فرح</button>
+                          <button type="button" data-assign-id="${escapeHtml(r.id)}" data-assign-name="عائشة" class="js-quick-assign px-2.5 py-1 rounded-lg text-[11px] font-bold bg-violet-600 text-white hover:bg-violet-700 transition">عائشة</button>
+                          <button type="button" data-assign-id="${escapeHtml(r.id)}" data-assign-name="نواف" class="js-quick-assign px-2.5 py-1 rounded-lg text-[11px] font-bold bg-amber-600 text-white hover:bg-amber-700 transition">نواف</button>
+                        </div>`
+                      : ''
+                  }
                 </div>
               </article>
             `;
@@ -1028,6 +1058,7 @@
 
         if (newUnknowns.length > 0 && state.mode === 'supabase') {
           const sampleName = newUnknowns[0].receiver_name || 'غير محدد';
+          playAlertTone();
           showToast(`⚠️ تنبيه: وصل إيصال لمستلم غير الأربعة (${sampleName})`);
         }
       }
@@ -1289,7 +1320,7 @@
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `receipts_${new Date().toISOString().slice(0, 10)}.csv`;
+        a.download = `receipts_${RECIPIENT_META[state.activeRecipient]?.label || 'all'}_${new Date().toISOString().slice(0, 10)}.csv`;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -1405,6 +1436,28 @@
       });
 
       el.receiptsContainer.addEventListener('click', async (e) => {
+        const assignBtn = e.target.closest('.js-quick-assign');
+        if (assignBtn) {
+          const targetId = assignBtn.dataset.assignId;
+          const newName = assignBtn.dataset.assignName;
+          if (state.mode === 'supabase' && state.supabaseClient) {
+            const { error } = await state.supabaseClient
+              .from('receipts')
+              .update({ receiver_name: newName })
+              .eq('id', targetId);
+            if (error) {
+              showToast('تعذر النقل: ' + error.message);
+              return;
+            }
+          }
+          state.receipts = state.receipts.map((x) =>
+            String(x.id) === String(targetId) ? { ...x, receiver_name: newName } : x
+          );
+          renderAll();
+          showToast(`تم نقل الإيصال إلى قسم ${newName} وتحديث الإجماليات`);
+          return;
+        }
+
         const copyBtn = e.target.closest('.js-copy-text');
         if (copyBtn) {
           const txt = copyBtn.dataset.copyText || '';
