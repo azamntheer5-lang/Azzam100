@@ -87,6 +87,51 @@
 
   <main class="max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5 sm:space-y-6">
 
+    <!-- شريط تنبيه عند وجود أي إيصال لمستلم غير الأربعة -->
+    <section id="unknownAlertBanner" class="hidden rounded-2xl border-2 border-rose-300 bg-rose-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+      <div class="flex items-start sm:items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+          <i data-lucide="alert-triangle" class="w-5 h-5"></i>
+        </div>
+        <div>
+          <p class="text-sm font-extrabold text-rose-900">تنبيه: يوجد <span id="unknownAlertCount">0</span> إيصال لمستلم غير (غزوى / فرح / عائشة / نواف)</p>
+          <p class="text-xs text-rose-700">تم عزل هذه الإيصالات في قسم التنبيهات حتى لا تختلط بحسابات المستلمين الأربعة.</p>
+        </div>
+      </div>
+      <button id="btnViewUnknowns" type="button" class="px-4 py-2 rounded-xl text-xs sm:text-sm font-bold bg-rose-600 text-white hover:bg-rose-700 transition shrink-0">
+        عرض الإيصالات غير المصنّفة
+      </button>
+    </section>
+
+    <!-- تبويبات المستلمين المستقلة (كل مستلم لوحده تمامًا بدون خلط) -->
+    <section aria-label="تصنيفات المستلمين" class="glass-card rounded-2xl p-2.5 sm:p-3">
+      <div id="recipientTabs" class="grid grid-cols-2 sm:grid-cols-5 gap-2">
+        <button type="button" data-recipient="ghazwa" class="recipient-tab flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition border">
+          <span>غزوى</span>
+          <span id="badge-ghazwa" class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">0</span>
+        </button>
+        <button type="button" data-recipient="farah" class="recipient-tab flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition border">
+          <span>فرح</span>
+          <span id="badge-farah" class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-800">0</span>
+        </button>
+        <button type="button" data-recipient="aisha" class="recipient-tab flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition border">
+          <span>عائشة</span>
+          <span id="badge-aisha" class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-violet-100 text-violet-800">0</span>
+        </button>
+        <button type="button" data-recipient="nawaf" class="recipient-tab flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition border">
+          <span>نواف</span>
+          <span id="badge-nawaf" class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">0</span>
+        </button>
+        <button type="button" data-recipient="unknown" class="recipient-tab col-span-2 sm:col-span-1 flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition border">
+          <span>⚠️ غير الأربعة</span>
+          <span id="badge-unknown" class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800">0</span>
+        </button>
+      </div>
+      <div class="mt-2.5 px-1 flex items-center justify-between text-[11px] text-slate-500">
+        <span>القسم النشط حاليًا: <strong id="activeRecipientLabel" class="text-slate-900">غزوى</strong> (الإجماليات أدناه تخص هذا المستلم فقط)</span>
+      </div>
+    </section>
+
     <!-- بطاقات الإجمالي العلوي: يومي / أسبوعي / شهري مع التحديث التلقائي والتصفير -->
     <section aria-label="ملخص الإجماليات" class="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
       <!-- إجمالي اليوم -->
@@ -392,7 +437,7 @@
           id: 'demo-1',
           receipt_type: 'image',
           sender_name: 'محمد عبدالله السعيد',
-          receiver_name: 'مؤسسة الأفق للخدمات',
+          receiver_name: 'غزوى عويض المسواط',
           amount_numeric: 1250,
           currency: 'ر.س',
           amount_display: '1,250 ر.س',
@@ -416,7 +461,7 @@
           id: 'demo-2',
           receipt_type: 'pdf',
           sender_name: 'خالد ناصر الحربي',
-          receiver_name: 'مؤسسة الأفق للخدمات',
+          receiver_name: 'فرح فهد العصيمي',
           amount_numeric: 850,
           currency: 'ر.س',
           amount_display: '850 ر.س',
@@ -432,7 +477,7 @@
           id: 'demo-3',
           receipt_type: 'text',
           sender_name: 'سالم عوض باوزير',
-          receiver_name: 'أحمد علي المنصور',
+          receiver_name: 'عائشة عبدالله الغامدي',
           amount_numeric: 450,
           currency: 'ر.س',
           amount_display: '450 ر.س',
@@ -450,7 +495,7 @@
           id: 'demo-4',
           receipt_type: 'image',
           sender_name: 'فهد عبدالرحمن القحطاني',
-          receiver_name: 'مؤسسة الأفق للخدمات',
+          receiver_name: 'نواف السعيد',
           amount_numeric: 2100,
           currency: 'ر.س',
           amount_display: '2,100 ر.س',
@@ -472,12 +517,48 @@
         },
       ];
 
+      const RECIPIENT_META = {
+        ghazwa: { label: 'غزوى', pattern: /(غزو[ىةهأا]|عزو[ىةهأا])/i },
+        farah: { label: 'فرح', pattern: /(فرح)/i },
+        aisha: { label: 'عائشة', pattern: /(عائش[ةه]|عايش[ةه])/i },
+        nawaf: { label: 'نواف', pattern: /(نواف|نوّاف)/i },
+        unknown: { label: 'مستلم غير الأربعة (تنبيه)' },
+      };
+
+      function normalizeNameForMatch(s) {
+        return String(s || '')
+          .replace(/[\u064B-\u065F\u200E\u200F]/g, '')
+          .replace(/[أإآ]/g, 'ا')
+          .trim();
+      }
+
+      function classifyRecipient(receipt) {
+        const name = normalizeNameForMatch(receipt?.receiver_name || '');
+        if (!name) return 'unknown';
+        if (RECIPIENT_META.ghazwa.pattern.test(name)) return 'ghazwa';
+        if (RECIPIENT_META.farah.pattern.test(name)) return 'farah';
+        if (RECIPIENT_META.aisha.pattern.test(name)) return 'aisha';
+        if (RECIPIENT_META.nawaf.pattern.test(name)) return 'nawaf';
+        return 'unknown';
+      }
+
+      function loadLocalResets() {
+        try {
+          return JSON.parse(localStorage.getItem('per_recipient_resets_v1') || '{}');
+        } catch (_) {
+          return {};
+        }
+      }
+
       const state = {
         mode: 'demo',
         supabaseClient: null,
         realtimeChannel: null,
         receipts: [...DEMO_RECEIPTS],
         resets: { daily: null, weekly: null, monthly: null },
+        recipientResets: loadLocalResets(),
+        activeRecipient: 'ghazwa',
+        alertedUnknownIds: new Set(),
         filters: { search: '', type: 'all', bank: 'all' },
         pendingResetPeriod: null,
         previewOpenedAt: 0,
@@ -562,7 +643,8 @@
           d.setDate(1);
           d.setHours(0, 0, 0, 0);
         }
-        const resetIso = state.resets[period];
+        const key = `${state.activeRecipient}_${period}`;
+        const resetIso = state.recipientResets[key] || state.resets[period];
         if (resetIso) {
           const resetDate = new Date(resetIso);
           if (!isNaN(resetDate.getTime()) && resetDate > d) {
@@ -578,6 +660,7 @@
         let count = 0;
 
         for (const r of state.receipts) {
+          if (classifyRecipient(r) !== state.activeRecipient) continue;
           const ts = new Date(r.created_at);
           if (isNaN(ts.getTime()) || ts < start) continue;
           count += 1;
@@ -622,21 +705,25 @@
 
         el.dailyTotal.innerHTML = renderTotalsHtml(daily.entries);
         el.dailyCount.textContent = `${daily.count} إيصال`;
-        el.dailyResetMeta.textContent = state.resets.daily
-          ? `آخر تصفير: ${formatResetTime(state.resets.daily)}`
-          : 'يُحتسب تلقائيًا منذ بداية اليوم';
+        const dReset = state.recipientResets[`${state.activeRecipient}_daily`] || state.resets.daily;
+        const wReset = state.recipientResets[`${state.activeRecipient}_weekly`] || state.resets.weekly;
+        const mReset = state.recipientResets[`${state.activeRecipient}_monthly`] || state.resets.monthly;
+
+        el.dailyResetMeta.textContent = dReset
+          ? `آخر تصفير (${RECIPIENT_META[state.activeRecipient].label}): ${formatResetTime(dReset)}`
+          : `إجمالي اليوم لـ ${RECIPIENT_META[state.activeRecipient].label}`;
 
         el.weeklyTotal.innerHTML = renderTotalsHtml(weekly.entries);
         el.weeklyCount.textContent = `${weekly.count} إيصال`;
-        el.weeklyResetMeta.textContent = state.resets.weekly
-          ? `آخر تصفير: ${formatResetTime(state.resets.weekly)}`
-          : 'يُحتسب تلقائيًا منذ بداية الأسبوع';
+        el.weeklyResetMeta.textContent = wReset
+          ? `آخر تصفير (${RECIPIENT_META[state.activeRecipient].label}): ${formatResetTime(wReset)}`
+          : `إجمالي الأسبوع لـ ${RECIPIENT_META[state.activeRecipient].label}`;
 
         el.monthlyTotal.innerHTML = renderTotalsHtml(monthly.entries);
         el.monthlyCount.textContent = `${monthly.count} إيصال`;
-        el.monthlyResetMeta.textContent = state.resets.monthly
-          ? `آخر تصفير: ${formatResetTime(state.resets.monthly)}`
-          : 'يُحتسب تلقائيًا منذ بداية الشهر';
+        el.monthlyResetMeta.textContent = mReset
+          ? `آخر تصفير (${RECIPIENT_META[state.activeRecipient].label}): ${formatResetTime(mReset)}`
+          : `إجمالي الشهر لـ ${RECIPIENT_META[state.activeRecipient].label}`;
       }
 
       function syncBankFilterOptions() {
@@ -661,6 +748,7 @@
         const q = state.filters.search.trim().toLowerCase();
         return state.receipts
           .filter((r) => {
+            if (classifyRecipient(r) !== state.activeRecipient) return false;
             if (state.filters.type !== 'all' && r.receipt_type !== state.filters.type) return false;
             if (state.filters.bank !== 'all' && (r.bank_name || '').trim() !== state.filters.bank) return false;
             if (q) {
@@ -896,7 +984,56 @@
         if (window.lucide) window.lucide.createIcons();
       }
 
+      function renderRecipientTabs() {
+        const counts = { ghazwa: 0, farah: 0, aisha: 0, nawaf: 0, unknown: 0 };
+        const newUnknowns = [];
+
+        for (const r of state.receipts) {
+          const cat = classifyRecipient(r);
+          counts[cat] = (counts[cat] || 0) + 1;
+          if (cat === 'unknown' && !state.alertedUnknownIds.has(String(r.id))) {
+            state.alertedUnknownIds.add(String(r.id));
+            newUnknowns.push(r);
+          }
+        }
+
+        Object.keys(counts).forEach((k) => {
+          const badge = document.getElementById(`badge-${k}`);
+          if (badge) badge.textContent = counts[k];
+        });
+
+        const activeLabel = document.getElementById('activeRecipientLabel');
+        if (activeLabel) activeLabel.textContent = RECIPIENT_META[state.activeRecipient]?.label || '';
+
+        document.querySelectorAll('.recipient-tab').forEach((btn) => {
+          const key = btn.dataset.recipient;
+          const active = key === state.activeRecipient;
+          if (key === 'unknown') {
+            btn.className = active
+              ? 'recipient-tab col-span-2 sm:col-span-1 flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition border border-rose-600 bg-rose-600 text-white shadow-sm'
+              : 'recipient-tab col-span-2 sm:col-span-1 flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition border border-rose-200 bg-rose-50/70 text-rose-800 hover:bg-rose-100';
+          } else {
+            btn.className = active
+              ? 'recipient-tab flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition border border-slate-900 bg-slate-900 text-white shadow-sm'
+              : 'recipient-tab flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition border border-slate-200 bg-white text-slate-700 hover:bg-slate-50';
+          }
+        });
+
+        const banner = document.getElementById('unknownAlertBanner');
+        const countEl = document.getElementById('unknownAlertCount');
+        if (banner && countEl) {
+          countEl.textContent = counts.unknown;
+          banner.classList.toggle('hidden', counts.unknown === 0);
+        }
+
+        if (newUnknowns.length > 0 && state.mode === 'supabase') {
+          const sampleName = newUnknowns[0].receiver_name || 'غير محدد';
+          showToast(`⚠️ تنبيه: وصل إيصال لمستلم غير الأربعة (${sampleName})`);
+        }
+      }
+
       function renderAll() {
+        renderRecipientTabs();
         renderSummaryCards();
         syncBankFilterOptions();
         renderReceiptsList();
@@ -1052,19 +1189,15 @@
 
       async function executeReset(period) {
         const nowIso = new Date().toISOString();
-        if (state.mode === 'supabase' && state.supabaseClient) {
-          const { error } = await state.supabaseClient
-            .from('counter_resets')
-            .upsert({ period_key: period, reset_at: nowIso }, { onConflict: 'period_key' });
-          if (error) {
-            showToast('تعذر حفظ التصفير في Supabase: ' + error.message);
-            return;
-          }
-        }
-        state.resets[period] = nowIso;
+        const key = `${state.activeRecipient}_${period}`;
+        state.recipientResets[key] = nowIso;
+        try {
+          localStorage.setItem('per_recipient_resets_v1', JSON.stringify(state.recipientResets));
+        } catch (_) {}
         renderSummaryCards();
         const names = { daily: 'اليومي', weekly: 'الأسبوعي', monthly: 'الشهري' };
-        showToast(`تم تصفير الإجمالي ${names[period]} بنجاح`);
+        const recLabel = RECIPIENT_META[state.activeRecipient]?.label || '';
+        showToast(`تم تصفير الإجمالي ${names[period]} لقسم ${recLabel} بنجاح`);
       }
 
       let simCounter = 1;
@@ -1163,6 +1296,18 @@
         URL.revokeObjectURL(url);
         showToast('تم تصدير ملف الإكسل CSV بنجاح');
       }
+
+      document.getElementById('recipientTabs').addEventListener('click', (e) => {
+        const btn = e.target.closest('.recipient-tab');
+        if (!btn) return;
+        state.activeRecipient = btn.dataset.recipient;
+        renderAll();
+      });
+
+      document.getElementById('btnViewUnknowns').addEventListener('click', () => {
+        state.activeRecipient = 'unknown';
+        renderAll();
+      });
 
       el.searchInput.addEventListener('input', (e) => {
         state.filters.search = e.target.value;
