@@ -143,7 +143,14 @@ function findAmountsInLine(line) {
       index: start,
     });
   }
-  return out;
+  // رمز الريال (⃁) يُقرأ كثيرًا رقمًا مفردًا قبل المبلغ: «3 80.00» أو «1 120.00» — نتجاهل الرقم المفرد
+  return out.filter((a, i) => {
+    if (a.digitCount !== 1 || a.hasDecimal) return true;
+    const next = out[i + 1];
+    if (!next || !next.hasDecimal) return true;
+    const gap = s.slice(a.index + a.raw.length, next.index);
+    return !/^\s+$/.test(gap);
+  });
 }
 
 module.exports = {

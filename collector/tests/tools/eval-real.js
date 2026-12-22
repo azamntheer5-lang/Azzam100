@@ -12,7 +12,7 @@ if (!dir) {
   console.error('حدد REAL_SAMPLES_DIR');
   process.exit(2);
 }
-const cases = JSON.parse(fs.readFileSync(path.join(dir, 'ground_truth.json'), 'utf8'));
+const cases = JSON.parse(fs.readFileSync(path.join(dir, process.env.GT_FILE || 'ground_truth.json'), 'utf8'));
 const registry = JSON.parse(fs.readFileSync(path.join(dir, process.env.REGISTRY_FILE || 'registry.json'), 'utf8'));
 const eq = (a, b) => normalizeForMatch(a || '') === normalizeForMatch(b || '');
 

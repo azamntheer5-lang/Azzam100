@@ -230,3 +230,24 @@ test('mapping: الحقول المفقودة null وليست قيمًا مختر
   assert.equal(p.recipient_iban, null);
   assert.equal(p.transaction_date, null);
 });
+
+test('المبالغ في الصور: رمز الريال المقروء رقمًا، والصفر لا يُقبل أبدًا', () => {
+  const { parseAmountReading } = require('../src/extraction/pipeline');
+  const { Candidates } = require('../src/extraction/candidates');
+  // رمز الريال الجديد يُقرأ «3» أو «1» أو «#» قبل المبلغ
+  assert.deepEqual(findAmountsInLine('3 80.00').map((a) => a.value), ['80.00']);
+  assert.deepEqual(findAmountsInLine('1 120.00').map((a) => a.value), ['120.00']);
+  assert.equal(parseAmountReading('#120.00'), '120.00');
+  assert.equal(parseAmountReading('£120.00'), '120.00');
+  assert.equal(parseAmountReading('8 0 .00'), null, 'غامضة (رقم أم رمز؟): لا صوت بدل صوت خاطئ');
+  assert.equal(parseAmountReading('#80 00'), '80.00');
+  assert.equal(parseAmountReading('3 20'), '20.00', 'الرقم المفرد في البداية رمز عملة');
+  assert.equal(parseAmountReading('3 00'), null, 'الكسور وحدها ليست مبلغًا');
+  assert.equal(parseAmountReading('00'), null);
+  // مبلغ الحوالة الصفري يُرفض من كل المصادر
+  const c = new Candidates();
+  c.add('amount', '0.00', 0.9, 'ocr:x', '00');
+  c.add('fees', '0.00', 0.9, 'ocr:x', 'الرسوم 0');
+  assert.equal(c.has('amount'), false);
+  assert.equal(c.has('fees'), true, 'رسوم صفرية مقبولة');
+});

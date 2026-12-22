@@ -22,6 +22,8 @@ class Candidates {
 
   add(field, value, confidence, source, evidence) {
     if (value === null || value === undefined || value === '') return;
+    // مبلغ الحوالة لا يكون صفرًا أو سالبًا أبدًا (قراءة «00» من الكسور الصغيرة مثلًا)
+    if (field === 'amount' && !(Number(value) > 0)) return;
     if (!this.map.has(field)) this.map.set(field, new Map());
     const k = keyOf(field, value);
     const bucket = this.map.get(field);

@@ -84,8 +84,11 @@ function addMoney(field, values, cands, srcTag) {
       found = findAmountsInLine(a.text.replace(/\s*[:;]\s*/, '.'));
       lowConf = 0.6;
     }
-    // في حقل مبلغ صريح نأخذ أول رقم معقول (ليس رقم حساب)
-    const pick = found.find((f) => f.digitCount <= 9);
+    // في حقل مبلغ صريح نأخذ أول رقم معقول (ليس رقم حساب ولا صفرًا)، ونفضّل ما فيه كسور أو عملة
+    // رقم مفرد داخل سطر كلمات (مثل «١ نشاء أمر مستدام») ليس مبلغًا
+    const letters = (a.text.match(/[A-Za-z\u0621-\u064A]/g) || []).length;
+    const ok = found.filter((f) => f.digitCount <= 9 && (field !== 'amount' || (f.minor > 0 && !(f.digitCount === 1 && letters > 4))));
+    const pick = ok.find((f) => f.hasDecimal || f.hasCurrency) || ok[0];
     if (!pick) continue;
     const conf = baseConfidence(a.seg) * lowConf * (pick.hasCurrency || /[.,]\d{2}\b/.test(pick.raw) ? 1 : 0.9);
     cands.add(field, pick.value, Math.min(0.97, conf + 0.05), srcTag, a.text);

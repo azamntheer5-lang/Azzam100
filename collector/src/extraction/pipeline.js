@@ -78,13 +78,20 @@ async function ocrImageVariants(buffer, ctx, { label = 'image', page = 1 } = {})
   const labelCount = (x) => (x && x.probe ? Object.keys(x.probe.byField || {}).length : 0);
   const hasParty = (x) => x && x.probe && ['recipient_name', 'recipient_account', 'recipient_iban', 'recipient_account_last4'].some((f) => x.probe.cands.has(f));
   if (top && (labelCount(top) < 3 || !hasParty(top)) && Date.now() - ctx.started < ctx.limits.timeBudgetMs) {
-    const base = results.find((x) => x.variant === 'standard') || results[0];
-    const r = await ocr.recognize(base.buffer, { psm: '6' });
-    const segs = r.segments.map((s) => ({ ...s, page }));
-    const probe = parseStructured(segs, { referenceDate: ctx.referenceDate, srcTag: `ocr:${base.variant}_lines` });
-    const got = ['amount', 'recipient_name', 'recipient_account_last4', 'recipient_iban', 'recipient_account'].filter((f) => probe.cands.has(f)).length;
-    ctx.timings[`ocr_${label}_${base.variant}_psm6`] = r.ms;
-    results.push({ variant: `${base.variant}_psm6`, ocr: r, segments: segs, buffer: base.buffer, probe, score: got + r.meanConfidence / 100 + 0.01 * Object.keys(probe.byField || {}).length });
+    // نبدأ بالنسخة القياسية، وإن لم يظهر المستلم نجرب نسخة ثانية (لقطات الوضع الداكن خصوصًا)
+    const order = ['standard', 'plain', 'inverted'].map((n) => results.find((x) => x.variant === n)).filter(Boolean);
+    if (!order.length) order.push(results[0]);
+    for (const base of order.slice(0, 2)) {
+      if (Date.now() - ctx.started > ctx.limits.timeBudgetMs) break;
+      const r = await ocr.recognize(base.buffer, { psm: '6' });
+      const segs = r.segments.map((s) => ({ ...s, page }));
+      const probe = parseStructured(segs, { referenceDate: ctx.referenceDate, srcTag: `ocr:${base.variant}_lines` });
+      const got = ['amount', 'recipient_name', 'recipient_account_last4', 'recipient_iban', 'recipient_account'].filter((f) => probe.cands.has(f)).length;
+      ctx.timings[`ocr_${label}_${base.variant}_psm6`] = r.ms;
+      const entry = { variant: `${base.variant}_psm6`, ocr: r, segments: segs, buffer: base.buffer, probe, score: got + r.meanConfidence / 100 + 0.01 * Object.keys(probe.byField || {}).length };
+      results.push(entry);
+      if (hasParty(entry)) break;
+    }
   }
   // صورة مقلوبة أو مدارة 90°: ثقة منخفضة جدًا في كل النسخ
   const best = results.sort((a, b) => b.score - a.score)[0];
@@ -104,6 +111,76 @@ async function ocrImageVariants(buffer, ctx, { label = 'image', page = 1 } = {})
     }
   }
   return results.sort((a, b) => b.score - a.score);
+}
+
+// تحويل قراءة سطر المبلغ إلى قيمة: إزالة رمز الريال المقروء خطأً (#، £، م، ...) وإلصاق الكسور
+function parseAmountReading(text) {
+  const { findAmountsInLine } = require('../utils/money');
+  const { toAsciiDigits } = require('../utils/text');
+  let s = toAsciiDigits(String(text || '')).replace(/[^\d.,\s]/g, ' ').trim();
+  s = s.replace(/(\d)\s+([.,]\d{1,2})(?!\d)/g, '$1$2'); // «80 .00» -> «80.00»
+  // رقم مفرد في بداية السطر يليه رقم آخر = رمز الريال مقروءًا رقمًا («3 20» = 20)
+  s = s.replace(/^\d\s+(?=\d)/, '');
+  if (!/[.,]\d/.test(s)) s = s.replace(/^(\d{2,6})\s(\d{2})$/, '$1.$2'); // «80 00» -> «80.00»
+  const found = findAmountsInLine(s).filter((a) => a.minor > 0 && a.digitCount <= 9);
+  const pick = found.find((a) => a.hasDecimal) || found.find((a) => a.digitCount >= 2);
+  return pick ? pick.value : null;
+}
+
+// المبلغ يُكتب غالبًا بخط كبير بجانب رمز الريال الجديد؛ نقصّ سطره بعرض الصورة ونكبّره ونقرؤه
+// بوضع السطر الواحد بعدة مقاييس، وتُضاف كل قراءة كصوت مستقل يُجمع مع بقية النسخ
+async function readAmountLine(results, cands, ctx) {
+  try {
+    const sharp = require('sharp');
+    const ocr = require('../ocr/tesseract');
+    // نختار سطر المبلغ الأكثر أرقامًا بين كل النسخ (بعض النسخ تربط التسمية بسطر خاطئ)
+    const digitsIn = (t) => (String(t || '').match(/[0-9\u0660-\u0669]/g) || []).length;
+    let src = null;
+    let seg = null;
+    for (const x of results) {
+      for (const v of (x.probe && x.probe.byField.amount) || []) {
+        if (!v.seg || !v.seg.bbox) continue;
+        if (!seg || digitsIn(v.seg.text) > digitsIn(seg.text)) {
+          src = x;
+          seg = v.seg;
+        }
+      }
+    }
+    if (!seg || digitsIn(seg.text) < 2) return;
+    const { bbox } = seg;
+    const meta = await sharp(src.buffer).metadata();
+    const h = Math.max(8, bbox.y1 - bbox.y0);
+    const top = Math.max(0, Math.round(bbox.y0 - h * 0.35));
+    const height = Math.max(8, Math.min(meta.height - top, Math.round(h * 1.7)));
+    // نقص حول القيمة فقط (مع هامش لرمز العملة) حتى لا تدخل تسمية «Amount/المبلغ» في نفس الصف
+    const left = Math.max(0, Math.round(bbox.x0 - h * 1.4));
+    const width = Math.max(8, Math.min(meta.width - left, Math.round(bbox.x1 - bbox.x0 + h * 2.8)));
+    const reads = [];
+    let i = 0;
+    for (const target of [110, 170]) {
+      const scale = Math.max(0.8, Math.min(4, target / h));
+      // في الصور الداكنة النسخة «standard» غير معكوسة (نص فاتح على خلفية داكنة): نعكس القصاصة
+      const needsNegate = ctx.document.image && ctx.document.image.dark && /^standard/.test(src.variant);
+      let crop = sharp(src.buffer).extract({ left, top, width, height }).greyscale();
+      if (needsNegate) crop = crop.negate({ alpha: false });
+      const buf = await crop
+        .resize({ width: Math.round(width * scale), kernel: sharp.kernel.lanczos3 })
+        .normalize()
+        .extend({ top: 24, bottom: 24, left: 24, right: 24, background: '#ffffff' })
+        .png()
+        .toBuffer();
+      for (const mode of ['digits', 'line']) {
+        if (Date.now() - ctx.started > ctx.limits.timeBudgetMs) break;
+        const r = mode === 'digits' ? await ocr.recognizeDigits(buf) : await ocr.recognize(buf, { psm: '7' });
+        const value = parseAmountReading(r.text);
+        reads.push({ text: r.text.slice(0, 40), value });
+        if (value) cands.add('amount', value, Math.min(0.8, 0.45 + (r.meanConfidence || 0) / 300), `ocr:amount_line_${i++}`, r.text.slice(0, 60));
+      }
+    }
+    ctx.document.amount_line_reads = reads;
+  } catch (err) {
+    ctx.warnings.push('amount_line_failed');
+  }
 }
 
 // قراءة مخصصة للأرقام: نعيد قراءة منطقة المبلغ وأرقام الحساب بقائمة محارف رقمية فقط للتحقق
@@ -284,9 +361,10 @@ async function extractReceipt(input) {
         ocrCands.merge(tx.cands);
         ctx.document.ocr_confidence = Number(results[0].ocr.meanConfidence.toFixed(1));
         ctx.document.best_variant = results[0].variant;
-        const withAmount = results.find((x) => x.probe.byField.amount);
-        if (withAmount && (!ocrCands.has('amount') || ocrCands.best('amount').confidence < 0.75)) {
-          await verifyDigitsRegions(withAmount, ocrCands, ctx);
+        // المبلغ غير مؤكد (مفقود أو ضعيف أو تتنافس عليه قيم مختلفة): نعيد قراءة سطره وحده
+        const amountVals = ocrCands.has('amount') ? ocrCands.all('amount') : [];
+        if (!amountVals.length || amountVals[0].confidence < 0.85 || amountVals.length > 1) {
+          await readAmountLine(results, ocrCands, ctx);
         }
       }
       cands.merge(ocrCands);
@@ -417,4 +495,4 @@ async function extractReceipt(input) {
   };
 }
 
-module.exports = { extractReceipt, segmentsToText, ENGINE_VERSION, LIMITS, normalizeForMatch };
+module.exports = { extractReceipt, segmentsToText, ENGINE_VERSION, LIMITS, normalizeForMatch, parseAmountReading };
