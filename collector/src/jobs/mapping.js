@@ -103,7 +103,9 @@ function diffPatch(current, patch) {
     if (!(f in patch)) continue;
     const a = current[f] == null ? null : String(current[f]);
     const b = patch[f] == null ? null : String(patch[f]);
-    if (a !== b && !(a === '' && b === null) && !(a === null && b === '')) changes[f] = { from: current[f] ?? null, to: patch[f] ?? null };
+    // «120» و«120.00» نفس المبلغ: لا نعدّه تغييرًا (ولا تعارضًا مع تعديل يدوي)
+    const numericSame = a != null && b != null && /^-?\d+(\.\d+)?$/.test(a) && /^-?\d+(\.\d+)?$/.test(b) && Number(a) === Number(b);
+    if (a !== b && !numericSame && !(a === '' && b === null) && !(a === null && b === '')) changes[f] = { from: current[f] ?? null, to: patch[f] ?? null };
   }
   return changes;
 }

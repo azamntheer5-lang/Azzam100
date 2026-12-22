@@ -52,6 +52,8 @@ function assessDuplicate(candidate, existing) {
     if (!e || e.id === candidate.id) continue;
     if (e.deleted_at) continue;
     const target = e.duplicate_of || e.id;
+    // سجل مكرر «منّي» (أُعيد تفريغ الأصل): لا نجعل الأصل نسخة مكررة من نفسه
+    if (candidate.id && target === candidate.id) continue;
 
     // 1) نفس الملف حرفيًا
     if (candidate.file_sha256 && e.file_sha256 && candidate.file_sha256 === e.file_sha256) {

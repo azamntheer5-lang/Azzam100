@@ -251,3 +251,14 @@ test('المبالغ في الصور: رمز الريال المقروء رقم�
   assert.equal(c.has('amount'), false);
   assert.equal(c.has('fees'), true, 'رسوم صفرية مقبولة');
 });
+
+test('إعادة التفريغ: الأصل لا يصير نسخة مكررة من نفسه، و«120» = «120.00» ليس تعارضًا', () => {
+  const { assessDuplicate } = require('../src/dedupe/dedupe');
+  const { diffPatch } = require('../src/jobs/mapping');
+  const img = { id: 'img', reference_number: 'CS0261212-10PXFPUPX6', amount: '80.00' };
+  const pdf = { id: 'pdf', reference_number: 'CS0261212-10PXFPUPX6', amount: '80.00', duplicate_of: 'img' };
+  assert.equal(assessDuplicate(img, [pdf]).decision, 'unique');
+  assert.deepEqual(assessDuplicate({ ...pdf, duplicate_of: null }, [img]), { decision: 'duplicate', of: 'img', reason: 'same_reference' });
+  assert.deepEqual(diffPatch({ amount: 120 }, { amount: '120.00' }), {});
+  assert.ok(diffPatch({ amount: 120 }, { amount: '20.00' }).amount);
+});

@@ -144,12 +144,17 @@ async function applyDedupe(receipt, patch) {
     patch.duplicate_reason = d.reason;
     patch.needs_review = false;
   } else if (d.decision === 'possible_duplicate') {
+    patch.duplicate_of = null;
     patch.duplicate_reason = `possible:${d.reason}:${d.of}`;
     if (patch.status !== 'invalid' && patch.status !== 'failed') {
       patch.status = 'needs_review';
       patch.needs_review = true;
       patch.review_reasons = [...new Set([...(patch.review_reasons || []), 'possible_duplicate'])];
     }
+  } else {
+    // إعادة التفريغ أثبتت أنه ليس مكررًا: نزيل علامة التكرار القديمة
+    patch.duplicate_of = null;
+    patch.duplicate_reason = null;
   }
   return d;
 }
