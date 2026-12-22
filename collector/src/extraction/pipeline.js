@@ -79,7 +79,8 @@ async function ocrImageVariants(buffer, ctx, { label = 'image', page = 1 } = {})
   const hasParty = (x) => x && x.probe && ['recipient_name', 'recipient_account', 'recipient_iban', 'recipient_account_last4'].some((f) => x.probe.cands.has(f));
   if (top && (labelCount(top) < 3 || !hasParty(top)) && Date.now() - ctx.started < ctx.limits.timeBudgetMs) {
     // نبدأ بالنسخة القياسية، وإن لم يظهر المستلم نجرب نسخة ثانية (لقطات الوضع الداكن خصوصًا)
-    const order = ['standard', 'plain', 'inverted'].map((n) => results.find((x) => x.variant === n)).filter(Boolean);
+    const pref = info.dark ? ['plain', 'standard', 'inverted'] : ['standard', 'plain', 'inverted'];
+    const order = pref.map((n) => results.find((x) => x.variant === n)).filter(Boolean);
     if (!order.length) order.push(results[0]);
     for (const base of order.slice(0, 2)) {
       if (Date.now() - ctx.started > ctx.limits.timeBudgetMs) break;
@@ -335,6 +336,11 @@ async function extractReceipt(input) {
           ocrCands.merge(results[0].probe.cands, { weight: pdfUsable ? 0.9 : 1 });
           if (results[1]) ocrCands.merge(results[1].probe.cands, { weight: 0.8 });
           ctx.document.ocr_confidence = Number(results[0].ocr.meanConfidence.toFixed(1));
+          // PDF بلا طبقة نص (صورة داخل PDF): نفس مرحلة إعادة قراءة سطر المبلغ المستخدمة للصور
+          if (!pdfUsable && pg.page === 1) {
+            const vals = ocrCands.has('amount') ? ocrCands.all('amount') : [];
+            if (!vals.length || vals[0].confidence < 0.85 || vals.length > 1) await readAmountLine(results, ocrCands, ctx);
+          }
         }
         raw.ocr_text = ocrTexts.join('\n\f\n');
         const tx = parseTextual(raw.ocr_text, { referenceDate: ctx.referenceDate, srcTag: 'ocr_lines', baseConf: 0.5 });
