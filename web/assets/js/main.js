@@ -1068,15 +1068,15 @@ const SETTINGS_TABS = {
     }
     const v = st ? st.vision : null;
     body.innerHTML = `<div class="box"><b>${icon('bot', 16)} نموذج الرؤية (اختياري)</b>
-      <p class="muted" style="font-size:13px;margin:6px 0">الوضع الافتراضي محلي بالكامل (LOCAL_ONLY): لا تُرسل أي صورة أو PDF لأي جهة خارجية. عند التفعيل يُستخدم النموذج فقط للحقول غير المؤكدة (HYBRID)، ويُطلب من المزود عدم الاحتفاظ بالبيانات. قد يُحتسب على حسابك في OpenRouter حسب النموذج.</p>
-      <div class="switch"><span>مفتاح OpenRouter على الخادم</span><b>${v ? (v.has_key ? 'موجود' : 'غير موجود') : 'غير معروف'}</b></div>
-      <div class="switch"><span>النموذج</span><span class="num">${esc(v ? v.model || 'غير محدد (VISION_MODEL)' : '—')}</span></div>
+      <p class="muted" style="font-size:13px;margin:6px 0">الوضع الافتراضي محلي بالكامل (LOCAL_ONLY): لا تُرسل أي صورة أو PDF لأي جهة خارجية. عند التفعيل يُستخدم النموذج فقط للحقول غير المؤكدة (HYBRID)، يقبل الخادم مفاتيح Gemini أو OpenRouter أو OpenAI أو Anthropic، ويبدّل بينها تلقائيًا عند انتهاء الحصة أو رفض المفتاح. قد يُحتسب الاستخدام على حسابك لدى المزود، والطبقة المجانية في Gemini قد تستخدم البيانات لتحسين خدماتها.</p>
+      <div class="switch"><span>المفاتيح على الخادم</span><b>${v ? (v.has_key ? `${(v.keys || []).length} (${esc((v.providers || []).join('، '))})` : 'لا يوجد') : 'غير معروف'}</b></div>
+      ${(v && v.keys ? v.keys : []).map((k) => `<div class="switch"><span class="num" dir="ltr">${esc(k.provider || '؟')} ${esc(k.key)}</span><span class="muted">${esc({ ready: 'جاهز', rate_limited: 'انتهت الحصة مؤقتًا', rejected_key: 'مرفوض', unknown_format: 'صيغة غير معروفة', model_error: 'خطأ نموذج', temporary_error: 'خطأ مؤقت', no_vision_model: 'لا نموذج صور', no_free_vision_model: 'لا نموذج مجاني' }[k.status] || k.status)}${k.model ? ` · ${esc(k.model)}` : ''}</span></div>`).join('')}
       <div class="switch"><span>الوضع الفعلي الآن</span><b>${esc(v ? v.mode : '—')}</b></div>
       <label class="switch"><span>أوافق على إرسال صور الإيصالات غير الواضحة إلى نموذج الرؤية</span><input type="checkbox" id="ai-on" ${S.settings.vision_enabled === true ? 'checked' : ''}></label>
-      ${v && (!v.has_key || !v.model) ? '<div class="muted" style="font-size:12px">لن يعمل حتى يُضاف OPENROUTER_API_KEY و VISION_MODEL في متغيرات بيئة Render.</div>' : ''}</div>`;
+      ${v && !v.has_key ? '<div class="muted" style="font-size:12px">لن يعمل حتى يُضاف مفتاح في متغيرات بيئة Render: VISION_API_KEYS (مفتاح أو عدة مفاتيح مفصولة بفاصلة) أو GEMINI_API_KEY.</div>' : ''}</div>`;
     body.querySelector('#ai-on').onchange = async (e) => {
       const on = e.target.checked;
-      if (on && !(await confirmDialog('سيتم إرسال صور/ملفات الإيصالات غير الواضحة فقط إلى مزود خارجي (OpenRouter) لاستخراج الحقول. هل توافق؟', { okText: 'أوافق' }))) {
+      if (on && !(await confirmDialog('سيتم إرسال صور/ملفات الإيصالات غير الواضحة فقط إلى مزود خارجي (صاحب المفتاح: Gemini أو OpenRouter أو غيره) لاستخراج الحقول. هل توافق؟', { okText: 'أوافق' }))) {
         e.target.checked = false;
         return;
       }

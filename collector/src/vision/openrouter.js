@@ -8,9 +8,8 @@ const { normalizeAmountString, detectCurrencyCode } = require('../utils/money');
 const { ibanChecksumValid, normalizeIban, digitsOnly } = require('../utils/accounts');
 const { cleanPersonName, isLikelyPersonName, cleanText } = require('../utils/text');
 const { validYmd, parseTimeFromText } = require('../utils/dates');
-const { createLogger } = require('../utils/logger');
+const { usableKeys, collectKeys, keyStatus, runWithRotation } = require('./providers');
 
-const log = createLogger('vision');
 const MODES = ['LOCAL_ONLY', 'VISION_ONLY', 'HYBRID', 'AUTO'];
 
 const FIELD_KEYS = [
@@ -49,23 +48,29 @@ const PROMPT = `أنت مدقق إيصالات تحويلات بنكية سعو�
 - أرقام الحسابات والآيبان كما هي دون مسافات؛ إذا كانت مخفية بنجوم انسخها كما هي.
 - transaction_date بصيغة YYYY-MM-DD و transaction_time بصيغة HH:MM (24 ساعة).
 - transaction_status واحدة من: completed أو pending أو rejected أو cancelled أو null إن لم تُذكر.
-- confidence بين 0 و1 تعبر عن وضوح القراءة.`;
+- confidence بين 0 و1 تعبر عن وضوح القراءة.
+أعد كائن JSON واحدًا فقط بهذا الشكل: {"is_receipt": true|false, "notes": نص أو null, ثم لكل حقل من الحقول التالية كائن {"value": نص أو null, "evidence": نص أو null, "confidence": رقم}}.
+الحقول: ${FIELD_KEYS.join(', ')}.`;
 
 function getConfig() {
+  const keys = usableKeys();
   return {
-    apiKey: (process.env.OPENROUTER_API_KEY || '').trim(),
-    model: (process.env.VISION_MODEL || '').trim(),
-    fallbackModel: (process.env.VISION_FALLBACK_MODEL || '').trim(),
+    // للتوافق: هل يوجد مفتاح صالح الشكل واحد على الأقل (من أي مزود)
+    apiKey: keys.length ? 'configured' : '',
+    keysTotal: collectKeys().length,
+    keysUsable: keys.length,
+    providers: [...new Set(keys.map((k) => k.provider))],
+    model: (process.env.VISION_MODEL || '').trim() || (keys.length ? 'auto' : ''),
+    keys: keyStatus(),
     mode: MODES.includes((process.env.EXTRACTION_MODE || '').toUpperCase()) ? process.env.EXTRACTION_MODE.toUpperCase() : 'AUTO',
     timeoutMs: Number(process.env.VISION_TIMEOUT_MS || 45000),
   };
 }
 
-// الوضع الفعلي: بدون مفتاح أو بدون موافقة صريحة = محلي فقط دائمًا
+// الوضع الفعلي: بدون مفتاح صالح أو بدون موافقة صريحة من صاحب النظام = محلي فقط دائمًا
 function effectiveMode(consent) {
   const cfg = getConfig();
-  // لا نفترض اسم نموذج: يجب تحديده صراحة في VISION_MODEL
-  if (!cfg.apiKey || !cfg.model || !consent) return 'LOCAL_ONLY';
+  if (!cfg.keysUsable || !consent) return 'LOCAL_ONLY';
   if (cfg.mode === 'AUTO') return 'HYBRID';
   return cfg.mode;
 }
@@ -79,50 +84,6 @@ function uncertainFields(resolved) {
   if (low('sender_name', 0.6)) out.push('sender_name');
   if (!resolved.transaction_date) out.push('transaction_date');
   return out;
-}
-
-async function callOpenRouter({ images = [], text = null, model, cfg }) {
-  const content = [{ type: 'text', text: PROMPT }];
-  if (text) content.push({ type: 'text', text: `نص الإيصال:\n${text.slice(0, 6000)}` });
-  for (const img of images) content.push({ type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.buffer.toString('base64')}` } });
-  const body = {
-    model,
-    temperature: 0,
-    messages: [{ role: 'user', content }],
-    response_format: { type: 'json_schema', json_schema: schema() },
-    // عدم السماح للمزودين الذين يحتفظون بالبيانات للتدريب
-    provider: { data_collection: 'deny', require_parameters: true },
-  };
-  let lastErr;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), cfg.timeoutMs);
-    try {
-      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json', 'X-Title': 'Receipts Manager' },
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-      clearTimeout(timer);
-      if (res.status === 429 || res.status >= 500) {
-        lastErr = new Error(`openrouter_http_${res.status}`);
-        await new Promise((r) => setTimeout(r, 1500 * 2 ** attempt));
-        continue;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(`openrouter_http_${res.status}: ${String(data?.error?.message || '').slice(0, 160)}`);
-      const raw = data?.choices?.[0]?.message?.content || '';
-      const json = JSON.parse(String(raw).replace(/^```(?:json)?\s*|\s*```$/g, ''));
-      return { json, usage: data.usage || null, model: data.model || model };
-    } catch (err) {
-      clearTimeout(timer);
-      lastErr = err;
-      if (/openrouter_http_4\d\d/.test(err.message) && !/429/.test(err.message)) break;
-      await new Promise((r) => setTimeout(r, 1500 * 2 ** attempt));
-    }
-  }
-  throw lastErr || new Error('openrouter_failed');
 }
 
 // التحقق من مخرجات النموذج وتحويلها إلى مرشحين — يرفض أي قيمة غير صالحة أو بلا دليل
@@ -224,7 +185,7 @@ function createVisionHook({ consent, onUsage } = {}) {
   return {
     mode,
     async maybeRun({ kind, buffer, text, mime, resolved }) {
-      if (mode === 'LOCAL_ONLY') return { used: false, mode, reason: !cfg.apiKey ? 'no_api_key' : !cfg.model ? 'no_model' : 'consent_disabled' };
+      if (mode === 'LOCAL_ONLY') return { used: false, mode, reason: !cfg.keysUsable ? 'no_api_key' : 'consent_disabled' };
       const needs = uncertainFields(resolved);
       if (mode === 'HYBRID' && !needs.length) return { used: false, mode, reason: 'local_confident' };
       const images = [];
@@ -237,17 +198,11 @@ function createVisionHook({ consent, onUsage } = {}) {
         for (const p of pages) images.push({ mime: 'image/png', buffer: p.png });
       }
       const started = Date.now();
-      let res;
-      try {
-        res = await callOpenRouter({ images, text: kind === 'text' ? text : null, model: cfg.model, cfg });
-      } catch (err) {
-        if (!cfg.fallbackModel) throw err;
-        log.warn('فشل النموذج الأساسي، تجربة البديل', err.message);
-        res = await callOpenRouter({ images, text: kind === 'text' ? text : null, model: cfg.fallbackModel, cfg });
-      }
+      // تبديل تلقائي بين كل المفاتيح المتاحة حتى ينجح أحدها
+      const res = await runWithRotation({ prompt: PROMPT, schema: schema(), images, text: kind === 'text' ? text : null, timeoutMs: cfg.timeoutMs });
       const v = validateToCandidates(res.json, res.model, mode === 'VISION_ONLY' ? 1 : 0.85);
-      if (onUsage) onUsage({ model: res.model, usage: res.usage, ms: Date.now() - started });
-      return { used: true, mode, model: res.model, reason: needs.join(','), cands: v.cands, rejected: v.rejected, vision_is_receipt: v.isReceipt };
+      if (onUsage) onUsage({ model: res.model, provider: res.provider, usage: res.usage, ms: Date.now() - started });
+      return { used: true, mode, model: `${res.provider}:${res.model}`, reason: needs.join(','), cands: v.cands, rejected: v.rejected, vision_is_receipt: v.isReceipt };
     },
   };
 }

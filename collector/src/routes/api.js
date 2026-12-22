@@ -28,7 +28,7 @@ function createHandler({ whatsapp, leader }) {
         groups: wa.status === 'connected' ? whatsapp.state.groups.map((g) => ({ id: g.id, subject: g.subject, size: g.size, selected: g.id === whatsapp.state.targetGroupJid })) : [],
         worker: worker.metrics,
         jobs: await repo.jobStats().catch(() => null),
-        vision: { has_key: Boolean(vcfg.apiKey), model: vcfg.model, enabled: settings.vision_enabled === true, mode: effectiveMode(settings.vision_enabled === true) },
+        vision: { has_key: Boolean(vcfg.apiKey), model: vcfg.model, providers: vcfg.providers, keys: vcfg.keys, enabled: settings.vision_enabled === true, mode: effectiveMode(settings.vision_enabled === true) },
         memory_mb: Math.round(process.memoryUsage().rss / 1048576),
         uptime_s: Math.round(process.uptime()),
       };

@@ -34,6 +34,10 @@ function seed(base) {
   const fx = (n) => `${base}/collector/tests/fixtures/synthetic/${n}`;
   const today = new Date(now + 3 * 3600000).toISOString().slice(0, 10);
   const base0 = { legacy: false, needs_review: false, review_reasons: [], suggested_categories: [], manual_fields: [], excluded_from_totals: false, deleted_at: null, duplicate_of: null, currency_code: 'SAR', acknowledged_at: iso(1), extraction_method: 'local', field_sources: {}, proposed_at: null, transaction_status: null };
+  // دقائق منذ منتصف ليل الرياض: إيصال «وصل اليوم» يجب أن يبقى اليوم مهما كانت ساعة تشغيل الاختبار
+  const riyadhNow = new Date(now + 3 * 3600000);
+  const sinceMidnight = riyadhNow.getUTCHours() * 60 + riyadhNow.getUTCMinutes();
+  const todayMin = (m) => Math.max(1, Math.min(m, sinceMidnight - 1));
   const rec = (o) => ({ ...base0, ...o, received_at: o.received_at || iso(o.min || 5), created_at: o.received_at || iso(o.min || 5), transaction_at: o.transaction_at || iso((o.min || 5) + 1), transaction_date: o.transaction_date || today, amount_minor: Math.round(Number(o.amount) * 100) });
   const receipts = [
     rec({ id: 'r1', receipt_type: 'pdf', status: 'auto_classified', recipient_category: 'aisha', amount: '75.00', sender_name: 'سالم خالد العتيبي', recipient_name: 'عائشة عبدالله حمد الغامدي', recipient_account_last4: '0121', sender_bank: 'مصرف الراجحي', reference_number: 'TST2612110001', transaction_time: '23:00', file_path: 'originals/r1.pdf', page_count: 1, field_confidence: { amount: 0.95, recipient_name: 0.9, transaction_date: 0.9 }, min: 30 }),
@@ -42,7 +46,7 @@ function seed(base) {
     rec({ id: 'r4', receipt_type: 'image', status: 'other_recipient', recipient_category: 'other', amount: '40.00', sender_name: 'فرح فهد عايد العصيمي', recipient_name_raw: 'ماجد سعيد القحطاني', recipient_account_last4: '5555', sender_bank: 'مصرف الراجحي', file_path: 'originals/r4.png', acknowledged_at: null, account_full: true, recipient_account: '000000000000000005555', field_confidence: { amount: 0.9 }, min: 3 }),
     rec({ id: 'r5', receipt_type: 'text', status: 'needs_review', needs_review: true, review_reasons: ['last4_only'], suggested_categories: ['aisha'], recipient_category: null, amount: '20.00', recipient_name_raw: null, recipient_account_last4: '0121', raw_text: 'حوالة صادرة محلية\nمبلغ 20 SAR\nلحساب *0121', acknowledged_at: null, field_confidence: { amount: 0.85 }, min: 8 }),
     rec({ id: 'r6', receipt_type: 'pdf', status: 'auto_classified', recipient_category: 'aisha', amount: '60.00', transaction_status: 'rejected', review_reasons: ['transaction_rejected'], sender_name: 'خالد علي', recipient_name: 'عائشة عبدالله حمد الغامدي', file_path: 'originals/r6.pdf', field_confidence: { amount: 0.95 }, min: 120 }),
-    rec({ id: 'r7', receipt_type: 'pdf', status: 'auto_classified', recipient_category: 'ghazwa', amount: '30.00', sender_name: 'ضحى نافع', recipient_name: 'غزوه عويض المطيري', file_path: 'originals/r7.pdf', page_count: 2, field_confidence: { amount: 0.95 }, min: 200, transaction_at: iso(60 * 24 * 3), transaction_date: new Date(now - 3 * 86400000 + 3 * 3600000).toISOString().slice(0, 10) }),
+    rec({ id: 'r7', receipt_type: 'pdf', status: 'auto_classified', recipient_category: 'ghazwa', amount: '30.00', sender_name: 'ضحى نافع', recipient_name: 'غزوه عويض المطيري', file_path: 'originals/r7.pdf', page_count: 2, field_confidence: { amount: 0.95 }, min: todayMin(200), transaction_at: iso(60 * 24 * 3), transaction_date: new Date(now - 3 * 86400000 + 3 * 3600000).toISOString().slice(0, 10) }),
   ];
   return {
     session: null,
