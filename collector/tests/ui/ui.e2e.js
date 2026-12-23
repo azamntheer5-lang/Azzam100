@@ -423,6 +423,39 @@ const weekCard = (page) => page.locator('.pcard').nth(1).locator('.amount');
     assert.equal(r.status, 'other_recipient', 'الحوالة الصادرة تبقى «لجهة خارجية» ولا تتحول للمراجعة');
     assert.deepEqual(p5.errors, []);
   });
+  await check('v5: إضافة شخص جديد (مثل رائد) من تنبيه «مستلم جديد»: بطاقة + حساب + الإيصال ينتقل إليه', async () => {
+    const banner = p5.locator('.alert-banner');
+    const before = await p5.locator('.rcard').count();
+    await banner.locator('[data-act="add-person"]').first().click();
+    await p5.waitForSelector('#np-display');
+    assert.ok((await p5.inputValue('#np-full')).length > 3, 'الاسم الكامل مقترح من الإيصال');
+    await p5.fill('#np-display', 'رائد');
+    await p5.fill('#np-alias', 'ابو سعد');
+    await p5.screenshot({ path: path.join(SHOTS, 'v5-add-person.png') });
+    await p5.click('[data-save]');
+    await p5.waitForTimeout(400);
+    assert.equal(await p5.locator('.rcard').count(), before + 1);
+    const st = await p5.evaluate(() => window.__APP_STATE__);
+    const raed = st.recipients.find((r) => r.display_name === 'رائد');
+    assert.ok(raed, 'أُضيف');
+    assert.deepEqual(raed.full_name_variants, ['ابو سعد']);
+    assert.ok(st.accounts.some((a) => a.recipient_key === raed.key && a.last4 === '5555'), 'حُفظ آخر 4 له');
+    const moved = st.receipts.filter((r) => r.recipient_category === raed.key);
+    assert.equal(moved.length, 1);
+    assert.equal(moved[0].status, 'confirmed');
+    assert.match(await p5.locator(`.rcard[data-key="${raed.key}"] .total`).innerText(), /40\.00/);
+    assert.equal(await p5.locator('.alert-banner').count(), 0, 'اختفى التنبيه');
+    // ومن الإعدادات
+    await p5.click('[data-act="settings"]');
+    await p5.waitForSelector('[data-add-person]');
+    await p5.click('[data-add-person]');
+    await p5.fill('#np-display', 'محمد عبده');
+    await p5.click('[data-save]');
+    await p5.waitForTimeout(300);
+    assert.ok((await p5.evaluate(() => window.__APP_STATE__.recipients.map((r) => r.display_name))).includes('محمد عبده'));
+    await p5.keyboard.press('Escape');
+    assert.deepEqual(p5.errors, []);
+  });
   await c5.close();
 
   await check('لا أخطاء JavaScript في الصفحة', async () => {

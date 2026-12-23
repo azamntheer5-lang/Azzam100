@@ -315,6 +315,7 @@ function bannerHtml(stats) {
       <div class="muted">${esc(amountText(r.amount, r.currency_code) || UNCLEAR)} — ${esc(r.recipient_name_raw || r.recipient_name || UNCLEAR)}${r.recipient_account_last4 ? ` — حساب ••${esc(r.recipient_account_last4)}` : ''}</div>
       <div class="actions">
         ${peopleKeys().map((k) => `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="${k}">نقل إلى ${esc(recipientLabel(k))}</button>`).join('')}
+        <button class="btn btn-sm btn-primary" data-act="add-person" data-id="${r.id}">${icon('user-plus', 14)} إضافة كشخص جديد</button>
         <button class="btn btn-sm btn-ghost" data-act="ack" data-id="${r.id}">${icon('check', 14)} تأكيد أنه لغيرهم</button>
         ${others.length > 1 ? `<button class="btn btn-sm btn-ghost" data-act="select" data-key="other">عرض الكل</button>` : ''}
       </div>
@@ -550,7 +551,7 @@ function receiptHtml(r) {
       ${r.note ? `<div class="note" title="${esc(r.note_source === 'reply' ? 'رد على الإيصال في المجموعة' : r.note_source === 'caption' ? 'تعليق الصورة عند الإرسال' : 'ملاحظة يدوية')}">${icon('sticky-note', 13)}<span>${esc(r.note)}</span><span class="muted">${esc(r.note_source === 'reply' ? 'رد في المجموعة' : r.note_source === 'caption' ? 'تعليق الصورة' : 'يدوي')}</span></div>` : ''}
       ${reasons.length ? `<div class="reasons">${icon('circle-alert', 13)} ${esc(reasons.join('، '))}</div>` : ''}
       <div class="muted" style="font-size:11px">وصل ${esc(timeAgo(r.received_at || r.created_at))} · ${esc(method)}${quality != null ? ` · ثقة ${quality}%` : ''}</div>
-      ${isOther || isReview ? `<div class="quick-move">${people.map((k) => `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="${k}">${esc(recipientLabel(k))}</button>`).join('')}${isReview ? `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="other">غيرهم</button>` : ''}</div>` : ''}
+      ${isOther || isReview ? `<div class="quick-move">${people.map((k) => `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="${k}">${esc(recipientLabel(k))}</button>`).join('')}${isReview ? `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="other">غيرهم</button>` : ''}<button class="btn btn-sm" data-act="add-person" data-id="${r.id}" title="إضافة المستلم كشخص جديد له بطاقة">${icon('user-plus', 14)} شخص جديد</button></div>` : ''}
       <div class="ractions">
         <button class="btn btn-sm" data-act="edit" data-id="${r.id}">${icon('pencil', 14)} تعديل</button>
         <button class="btn btn-sm" data-act="details" data-id="${r.id}">${icon('info', 14)} التفاصيل</button>
@@ -706,7 +707,9 @@ function offerLearning(r, key) {
   };
   add('iban', r.recipient_iban, 'الآيبان');
   add('account', r.recipient_account, 'رقم الحساب');
-  const name = r.recipient_name_raw || r.recipient_name;
+  const rawName = r.recipient_name_raw || r.recipient_name;
+  // لا نحفظ عنوان حقل («تاريخ إنشاء الأمر») كاسم
+  const name = rawName && !LABEL_LIKE.test(` ${rawName} `) ? rawName : null;
   const rec = S.recipients.find((x) => x.key === key);
   const nameKnown = rec && [rec.full_name, ...(rec.full_name_variants || [])].filter(Boolean).some((n) => n === name);
   if (!candidates.length && (!name || nameKnown || /\*/.test(name || ''))) return;
@@ -987,6 +990,59 @@ function moreMenu(id) {
   });
 }
 
+// إضافة شخص جديد (بطاقة) يدويًا — من تنبيه «مستلم جديد» أو من الإيصال أو من الإعدادات
+// من إيصال: يُقترح الاسم ورقم الحساب، ويُنقل الإيصال إليه مؤكدًا
+function addPersonDialog(r = null) {
+  const name = r ? String(r.recipient_name || r.recipient_name_raw || '').trim() : '';
+  const short = name.split(/\s+/).slice(0, name.split(/\s+/).length > 2 ? 2 : 1).join(' ');
+  const iban = r && /^SA\d{22}$/.test(String(r.recipient_iban || '').replace(/\s/g, '')) ? String(r.recipient_iban).replace(/\s/g, '') : null;
+  const acct = r && String(r.recipient_account || '').replace(/\D/g, '').length >= 8 ? String(r.recipient_account).replace(/\D/g, '') : null;
+  const last4 = r && r.recipient_account_last4 ? String(r.recipient_account_last4) : null;
+  const accTxt = iban ? `آيبان ${maskAccount(iban)}` : acct ? `حساب ${maskAccount(acct)}` : last4 ? `آخر 4 أرقام •••• ${last4}` : null;
+  const { el, close } = openModal({
+    title: 'إضافة شخص جديد',
+    body: `<div class="grid2">
+        <div class="field"><label for="np-display">الاسم على البطاقة</label><input id="np-display" value="${esc(short)}" placeholder="مثال: رائد" autocomplete="off"></div>
+        <div class="field"><label for="np-full">الاسم الكامل (للتصنيف التلقائي)</label><input id="np-full" value="${esc(name)}" placeholder="كما يظهر في الإيصالات" autocomplete="off"></div>
+        <div class="field"><label for="np-alias">أسماء أو كنى أخرى (افصل بفاصلة) — مثال: ام فرح</label><input id="np-alias" autocomplete="off"></div>
+        ${S.v5 ? `<div class="field"><label for="np-role">الدور</label><select id="np-role"><option value="member">عضو في الفريق</option><option value="manager">المدير المالي</option></select></div>` : ''}
+      </div>
+      ${accTxt ? `<label class="switch"><span>حفظ ${esc(accTxt)} له (يُصنف به تلقائيًا مستقبلًا)</span><input type="checkbox" id="np-acc" checked></label>` : ''}
+      ${r ? `<label class="switch"><span>نقل هذا الإيصال إليه واعتماده (${esc(amountText(r.amount, r.currency_code) || UNCLEAR)})</span><input type="checkbox" id="np-move" checked></label>` : ''}
+      <p class="muted" style="margin:0;font-size:12px">تظهر له بطاقة بالمستلم والمرسل فورًا. لا تُحذف أي بيانات، ويمكن تعديله أو إخفاؤه من الإعدادات.</p>`,
+    foot: `<button class="btn" data-no>إلغاء</button><button class="btn btn-primary" data-save>${icon('user-plus', 16)} إضافة</button>`,
+  });
+  el.querySelector('[data-no]').addEventListener('click', close);
+  el.querySelector('[data-save]').addEventListener('click', async () => {
+    const display = el.querySelector('#np-display').value.trim();
+    const full = el.querySelector('#np-full').value.trim() || null;
+    if (!display) return toast('اكتب الاسم على البطاقة');
+    if (S.recipients.some((x) => (x.display_name || '').trim() === display)) return toast('يوجد شخص بنفس الاسم');
+    const variants = el.querySelector('#np-alias').value.split(/[،,]/).map((x) => x.trim()).filter(Boolean);
+    const key = `p${Date.now().toString(36)}`;
+    const row = { key, display_name: display, full_name: full, full_name_variants: variants, aliases: [display.split(/\s+/)[0]].filter((a) => a.length >= 3 && !/^(محمد|احمد|أحمد|عبدالله|عبد)$/.test(a)), sort_order: Math.max(0, ...S.recipients.map((x) => Number(x.sort_order) || 0)) + 1, is_active: true };
+    if (S.v5) row.role = el.querySelector('#np-role').value;
+    const { error } = await sb.from('recipients').insert(row);
+    if (error) return toast(`تعذر الإضافة: ${error.message}`);
+    const accOn = el.querySelector('#np-acc') && el.querySelector('#np-acc').checked;
+    if (accOn) {
+      const acc = iban ? { kind: 'iban', value: iban, last4: iban.slice(-4) } : acct ? { kind: 'account', value: acct, last4: acct.slice(-4) } : { kind: 'masked', value: `****${last4}#${key}`, last4 };
+      const ar = await sb.from('recipient_accounts').insert({ recipient_key: key, ...acc, confirmed: true, source: 'manual', created_by: S.session.user.email, note: r ? 'من إيصال' : null });
+      if (ar.error) toast(`أُضيف الشخص، وتعذر حفظ الحساب: ${ar.error.message}`);
+    }
+    S.recipients = await q(sb.from('recipients').select('*').order('sort_order'), 'recipients');
+    S.accounts = await q(sb.from('recipient_accounts').select('*').order('created_at'), 'accounts');
+    close();
+    if (r && el.querySelector('#np-move') && el.querySelector('#np-move').checked) {
+      await updateReceipt(r.id, { recipient_category: key, status: r.amount ? 'confirmed' : 'needs_review', needs_review: !r.amount, acknowledged_at: new Date().toISOString(), manual_fields: addManual(r, ['recipient_category', 'status']) }, { quiet: true });
+    }
+    render();
+    toast(`أُضيف «${display}»`);
+  });
+}
+
+const LABEL_LIKE = /\s(?:تاريخ|رقم|مبلغ|المبلغ|حساب|الحساب|ايبان|آيبان|مرجع|المرجع|رسوم|الرسوم|الحالة|حالة|نوع|العملية|عملية|بنك|البنك|المستفيد|مستفيد|المرسل|المستلم|إنشاء|انشاء|الأمر|الامر|تحويل|حوالة|iban|amount|date|account|reference)\s/i;
+
 function resetLabel(key) {
   const [k, d] = String(key).split('~');
   return d === 'sent' ? `${recipientLabel(k)} (المرسلة)` : recipientLabel(k);
@@ -1097,7 +1153,7 @@ const SETTINGS_TABS = {
             <div class="grid2">
               <div class="field"><label>الاسم المختصر</label><input data-f="display_name" value="${esc(r.display_name)}"></div>
               <div class="field"><label>الاسم الكامل</label><input data-f="full_name" value="${esc(r.full_name || '')}" placeholder="${NA}"></div>
-              <div class="field"><label>صيغ أخرى للاسم الكامل (افصل بفاصلة)</label><input data-f="full_name_variants" value="${esc((r.full_name_variants || []).join('، '))}"></div>
+              <div class="field"><label>صيغ أخرى للاسم وكنى تُصنف مباشرة (افصل بفاصلة) — مثال: ام فرح</label><input data-f="full_name_variants" value="${esc((r.full_name_variants || []).join('، '))}"></div>
               <div class="field"><label>أسماء بديلة (افصل بفاصلة)</label><input data-f="aliases" value="${esc((r.aliases || []).join('، '))}"></div>
               <div class="field"><label>البنك</label><input data-f="bank" value="${esc(r.bank || '')}"></div>
               <div class="field"><label>ملاحظات</label><input data-f="notes" value="${esc(r.notes || '')}"></div>
@@ -1117,8 +1173,13 @@ const SETTINGS_TABS = {
         })
         .join('');
     };
-    draw();
+    const drawAll = () => {
+      draw();
+      body.insertAdjacentHTML('afterbegin', `<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="btn btn-primary btn-sm" data-add-person>${icon('user-plus', 14)} إضافة شخص</button></div>`);
+    };
+    drawAll();
     body.onclick = async (e) => {
+      if (e.target.closest('[data-add-person]')) return addPersonDialog(null);
       const box = e.target.closest('[data-rkey]');
       if (!box) return;
       const key = box.dataset.rkey;
@@ -1390,6 +1451,8 @@ app.addEventListener('click', async (e) => {
     if (lvl === 'person' || lvl === 'dir') S.bucket = null;
     S.payee = null;
     render();
+  } else if (act === 'add-person') {
+    addPersonDialog(id ? S.receipts.find((r) => r.id === id) : null);
   } else if (act === 'payee-kind') {
     setPayeeKind(b.dataset.key, b.dataset.kind);
   } else if (act === 'refresh') {

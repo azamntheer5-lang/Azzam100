@@ -12,7 +12,7 @@ const { assessDuplicate } = require('../dedupe/dedupe');
 const { createVisionHook } = require('../vision/openrouter');
 const { extractionToPatch, diffPatch, applicablePatch } = require('./mapping');
 const { hashParticipant, messageTimestamp, isReceiptLikeText } = require('../whatsapp/messages');
-const { recordReply, applyPendingNotes, captionNote, notePatch } = require('../notes/notes');
+const { recordReply, applyPendingNotes, captionNote, fullNotePatch } = require('../notes/notes');
 const { createLogger } = require('../utils/logger');
 
 const log = createLogger('jobs');
@@ -216,7 +216,11 @@ async function processIngest(job) {
   if (result.ok && patch.status !== 'invalid') await applyDedupe(receipt, patch);
   // تعليق الصورة وقت الإرسال («ايجار الشقه») = ملاحظة على الإيصال
   const cap = p.kind !== 'text' ? captionNote(p.caption) : null;
-  if (cap && !receipt.note) Object.assign(patch, notePatch(receipt, { ...cap, at: p.wa_timestamp || p.received_at }));
+  if (cap && !receipt.note) {
+    // تعليق الصورة: ملاحظة، وإن ذكر شخصًا («لفرح») فهو تأكيد يدوي من المرسل
+    const reg = await repo.loadRegistry().catch(() => []);
+    Object.assign(patch, fullNotePatch({ ...receipt, ...patch }, { ...cap, wa_timestamp: p.wa_timestamp || p.received_at }, reg).patch);
+  }
   const saved = await saveWithDedupe(receipt, patch);
   // ردود وصلت قبل انتهاء التفريغ
   try {

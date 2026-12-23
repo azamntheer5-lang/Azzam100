@@ -268,6 +268,56 @@ test('integration (Postgres)', { skip: !enabled && 'TEST_PG_URL غير مضبو�
       assert.equal(s1.note, 'ايجار الشقه');
     });
 
+    await t.test('v5: رد يذكر شخصًا («هذا لفرح») = تأكيد يدوي: ينقل الإيصال ويُحتسب، والقيمة السابقة محفوظة', async () => {
+      require('../src/notes/notes')._resetRegistryCache();
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-M1', remoteJid: '1@g.us' } },
+        { kind: 'text', text: 'حوالة صادرة محلية\nمبلغ 60 SAR\nلـ ريم سالم\nالرقم المرجعي: REFM1' }
+      );
+      await runAllJobs();
+      const before = await repo.getReceiptByMessageId('MSG-M1');
+      assert.equal(before.status, 'other_recipient');
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-M1R', remoteJid: '1@g.us' }, messageTimestamp: Math.floor(Date.now() / 1000) },
+        { kind: 'text', text: 'هذا لفرح', reply: { quotedId: 'MSG-M1', quotedKind: 'text', quotedText: '' } }
+      );
+      const after = await repo.getReceiptByMessageId('MSG-M1');
+      assert.equal(after.recipient_category, 'farah');
+      assert.equal(after.status, 'confirmed');
+      assert.ok(after.manual_fields.includes('recipient_category'));
+      const h = after.note_history[after.note_history.length - 1];
+      assert.equal(h.previous.status, 'other_recipient');
+      const a = await db.client.query(`select count(*)::int n from audit_log where action = 'reply_assign' and entity_id = $1`, [after.id]);
+      assert.equal(a.rows[0].n, 1);
+    });
+
+    await t.test('v5: الكنية «ام فرح» مسجلة لعائشة → تُصنف لعائشة تلقائيًا وبالرد، لا لفرح', async () => {
+      await db.client.query(`update recipients set full_name_variants = array['ام فرح'] where key = 'aisha'`);
+      require('../src/notes/notes')._resetRegistryCache();
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-K1', remoteJid: '1@g.us' } },
+        { kind: 'text', text: 'حوالة صادرة محلية\nمبلغ 45 SAR\nلـ ام فرح\nالرقم المرجعي: REFK1' }
+      );
+      await runAllJobs();
+      const rec = await repo.getReceiptByMessageId('MSG-K1');
+      assert.equal(rec.recipient_category, 'aisha');
+      assert.equal(rec.status, 'auto_classified');
+      // رد بالكنية على إيصال آخر
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-K2', remoteJid: '1@g.us' } },
+        { kind: 'text', text: 'حوالة صادرة محلية\nمبلغ 33 SAR\nلـ هند ناصر\nالرقم المرجعي: REFK2' }
+      );
+      await runAllJobs();
+      await worker.onWhatsAppMessage({ key: { id: 'MSG-K2R', remoteJid: '1@g.us' } }, { kind: 'text', text: 'لام فرح', reply: { quotedId: 'MSG-K2', quotedKind: 'text', quotedText: '' } });
+      assert.equal((await repo.getReceiptByMessageId('MSG-K2')).recipient_category, 'aisha');
+    });
+
+    await t.test('v5: رد يذكر شخصين أو بنفي لا ينقل شيئًا', async () => {
+      await worker.onWhatsAppMessage({ key: { id: 'MSG-K3R', remoteJid: '1@g.us' } }, { kind: 'text', text: 'مو لفرح', reply: { quotedId: 'MSG-K1', quotedKind: 'text', quotedText: '' } });
+      await worker.onWhatsAppMessage({ key: { id: 'MSG-K4R', remoteJid: '1@g.us' } }, { kind: 'text', text: 'لفرح ولعائشة', reply: { quotedId: 'MSG-K1', quotedKind: 'text', quotedText: '' } });
+      assert.equal((await repo.getReceiptByMessageId('MSG-K1')).recipient_category, 'aisha');
+    });
+
     await t.test('v5: الجهات (payees) تُحفظ بتصنيف يدوي', async () => {
       await db.client.query(`insert into payees (key, display_name, kind) values ('name:ساره محمد القحطاني', 'سارة محمد القحطاني', 'specialist')`);
       const r = await db.client.query(`select kind from payees where key = 'name:ساره محمد القحطاني'`);

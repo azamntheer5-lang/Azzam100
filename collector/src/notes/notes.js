@@ -8,6 +8,7 @@
 
 const repo = require('../database/repo');
 const { detectPurpose, isNoteText } = require('./purpose');
+const { detectPersonMention, mentionPatch } = require('./mention');
 const { isReceiptLikeText } = require('../whatsapp/messages');
 const { createLogger } = require('../utils/logger');
 
@@ -55,13 +56,36 @@ async function recordReply({ messageId, quotedId, quotedKind, quotedText, text, 
   return { stored: true, applied: false };
 }
 
-async function applyNote(receipt, note) {
+// سجل الأشخاص (مخزن مؤقتًا دقيقة واحدة)
+let regCache = { at: 0, data: null };
+async function registry() {
+  if (!regCache.data || Date.now() - regCache.at > 60000) regCache = { at: Date.now(), data: await repo.loadRegistry() };
+  return regCache.data;
+}
+
+// ملاحظة + (إن ذُكر شخص في الرد) تأكيد المستلم/المرسل — تأكيد يدوي من المجموعة بطلب المالك
+function fullNotePatch(receipt, note, reg) {
   const patch = notePatch(receipt, { text: note.text, source: note.source || 'reply', at: note.wa_timestamp || note.created_at, purpose: note.purpose });
+  const mention = detectPersonMention(note.text, reg);
+  const mp = mention ? mentionPatch({ ...receipt, ...patch }, mention) : null;
+  if (mp) {
+    Object.assign(patch, mp);
+    // نحفظ القيم السابقة في سجل الملاحظات للتراجع
+    const h = patch.note_history || [];
+    if (h.length) h[h.length - 1] = { ...h[h.length - 1], assigned: { recipient: mention.recipient || null, sender: mention.sender || null }, previous: { recipient_category: receipt.recipient_category || null, sender_category: receipt.sender_category || null, status: receipt.status } };
+  }
+  return { patch, mention: mp ? mention : null };
+}
+
+async function applyNote(receipt, note) {
+  const reg = await registry().catch(() => []);
+  const { patch, mention } = fullNotePatch(receipt, note, reg);
   await repo.updateReceipt(receipt.id, patch);
-  // رد على نسخة مكررة: الملاحظة تخص الحوالة الأصلية أيضًا
+  if (mention) await repo.audit('whatsapp', 'reply_assign', 'receipts', receipt.id, { text: note.text, ...mention, previous: { recipient_category: receipt.recipient_category, sender_category: receipt.sender_category, status: receipt.status } });
+  // رد على نسخة مكررة: الملاحظة (والتأكيد) تخص الحوالة الأصلية أيضًا
   if (receipt.duplicate_of) {
     const original = await repo.getReceipt(receipt.duplicate_of).catch(() => null);
-    if (original) await repo.updateReceipt(original.id, notePatch(original, { text: note.text, source: note.source || 'reply', at: note.wa_timestamp || note.created_at, purpose: note.purpose }));
+    if (original) await repo.updateReceipt(original.id, fullNotePatch(original, note, reg).patch);
   }
   if (note.id) await repo.markNoteApplied(note.id, receipt.id);
   await repo.audit('whatsapp', 'note_applied', 'receipts', receipt.id, { text: note.text, source: note.source || 'reply', purpose: note.purpose || null });
@@ -89,4 +113,4 @@ function captionNote(caption) {
   return { text: t.slice(0, 300), source: 'caption', purpose: p ? p.purpose : null };
 }
 
-module.exports = { notePatch, recordReply, applyNote, applyPendingNotes, captionNote };
+module.exports = { notePatch, fullNotePatch, recordReply, applyNote, applyPendingNotes, captionNote, _resetRegistryCache: () => (regCache = { at: 0, data: null }) };

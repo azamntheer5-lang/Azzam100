@@ -47,6 +47,12 @@ function canonicalTokens(name) {
   return out;
 }
 
+// صيغة اسم محفوظة خطأً وهي في الحقيقة عنوان حقل من الإيصال («تاريخ إنشاء الأمر») — تُتجاهل
+const LABEL_WORDS = /(?:^|\s)(?:تاريخ|رقم|مبلغ|المبلغ|حساب|الحساب|ايبان|آيبان|الايبان|مرجع|المرجع|الرسوم|رسوم|الحالة|حالة|نوع|العملية|عملية|بنك|البنك|المستفيد|مستفيد|المرسل|المستلم|إنشاء|انشاء|الأمر|الامر|تحويل|حوالة|iban|amount|date|account|reference)(?:\s|$)/i;
+function isLabelLike(n) {
+  return LABEL_WORDS.test(String(n || '').trim());
+}
+
 function prepareRegistry(recipients) {
   return (recipients || [])
     .filter((r) => r && r.key && r.active !== false)
@@ -55,7 +61,7 @@ function prepareRegistry(recipients) {
       const ibans = accounts.filter((a) => a.kind === 'iban').map((a) => normalizeIban(a.value));
       const nums = accounts.filter((a) => a.kind !== 'iban' && a.kind !== 'masked').map((a) => digitsOnly(a.value));
       const last4s = new Set(accounts.map((a) => a.last4 || digitsOnly(a.value).slice(-4)).filter((x) => x && x.length === 4));
-      const fullNames = [r.full_name, ...(r.full_name_variants || [])].filter(Boolean);
+      const fullNames = [r.full_name, ...(r.full_name_variants || [])].filter((n) => n && !isLabelLike(n));
       const fullTokens = fullNames.map(canonicalTokens).filter((t) => t.length);
       const aliasTokens = new Set([r.display_name, ...(r.aliases || [])].filter(Boolean).flatMap((a) => canonicalTokens(a)));
       if (fullTokens[0] && fullTokens[0][0]) aliasTokens.add(fullTokens[0][0]);
@@ -283,4 +289,5 @@ function classifySender(fields, recipients) {
   return { category: best.key, reason: best.reason, confidence: best.confidence, candidates: keys };
 }
 
-module.exports = { classify, classifySender, prepareRegistry, nameEvidence, maskedCompatible, canonicalTokens, levenshtein };
+module.exports = {
+  isLabelLike, classify, classifySender, prepareRegistry, nameEvidence, maskedCompatible, canonicalTokens, levenshtein };
