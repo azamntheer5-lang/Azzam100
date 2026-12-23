@@ -40,6 +40,20 @@ class Candidates {
     }
   }
 
+  // حذف قيم ثبت أنها أثر قراءة (مثل رقم زائد من حرف مقروء رقمًا)
+  drop(field, predicate) {
+    if (!this.map.has(field)) return 0;
+    const bucket = this.map.get(field);
+    let n = 0;
+    for (const [k, c] of bucket) {
+      if (predicate(c)) {
+        bucket.delete(k);
+        n++;
+      }
+    }
+    return n;
+  }
+
   has(field) {
     return this.map.has(field) && this.map.get(field).size > 0;
   }

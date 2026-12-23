@@ -9,7 +9,7 @@ const crypto = require('crypto');
 const { Candidates } = require('./candidates');
 const { sniffFileType, detectLanguage, receiptLikelihood } = require('./detect');
 const { parseStructured } = require('../parsers/structured');
-const { parseTextual, detectStatus } = require('../parsers/textual');
+const { parseTextual, detectStatus, detectStatusSkeleton } = require('../parsers/textual');
 const { detectProfile } = require('../parsers/profiles');
 const { classify } = require('../classification/classify');
 const { rasm, arabicTextQuality, cleanText, normalizeForMatch } = require('../utils/text');
@@ -48,6 +48,19 @@ function segmentsToText(segments) {
     .join('\n');
 }
 
+// لقطات الرسائل النصية (SMS) والإشعارات نص حر بلا تسميات «الحقل: القيمة»: نقرأ كل محاولة OCR كنص حر أيضًا
+const PARTY_FIELDS = ['amount', 'recipient_name', 'recipient_account_last4', 'recipient_iban'];
+function probeAttempt(segs, text, ctx, tag, meanConfidence = 0) {
+  const probe = parseStructured(segs, { referenceDate: ctx.referenceDate, srcTag: `ocr:${tag}` });
+  // نص السطور بعد تصحيح اتجاه العربي/اللاتيني؛ نص Tesseract الخام يقلب الترتيب ويلصق الكلمات أحيانًا
+  const lineText = segs.length ? segs.map((x) => x.text).join('\n') : text || '';
+  // قراءة OCR واضحة جدًا تقترب من النص الأصلي: الثقة من 0.5 (قراءة ضعيفة) حتى 0.8 (ثقة OCR ≥ 95)
+  const baseConf = 0.5 + 0.3 * Math.max(0, Math.min(1, (meanConfidence - 60) / 35));
+  const tx = parseTextual(lineText, { referenceDate: ctx.referenceDate, srcTag: `ocr_text:${tag}`, baseConf });
+  const got = PARTY_FIELDS.filter((f) => probe.cands.has(f) || tx.cands.has(f)).length;
+  return { probe, tx, got };
+}
+
 async function ocrImageVariants(buffer, ctx, { label = 'image', page = 1 } = {}) {
   const { imageInfo, buildVariants, rotateBuffer } = require('../ocr/preprocess');
   const ocr = require('../ocr/tesseract');
@@ -64,10 +77,11 @@ async function ocrImageVariants(buffer, ctx, { label = 'image', page = 1 } = {})
     const segs = r.segments.map((s) => ({ ...s, page }));
     results.push({ variant: v.name, skew: v.skew, ocr: r, segments: segs, buffer: v.buffer });
     ctx.timings[`ocr_${label}_${v.name}`] = r.ms;
-    // تقييم جودة هذه النسخة: هل وجدنا تسميات أساسية ومبلغًا؟
-    const probe = parseStructured(segs, { referenceDate: ctx.referenceDate, srcTag: `ocr:${v.name}` });
-    const got = ['amount', 'recipient_name', 'recipient_account_last4', 'recipient_iban'].filter((f) => probe.cands.has(f)).length;
+    // تقييم جودة هذه النسخة: هل وجدنا مبلغًا وجهة المستلم (كنموذج بتسميات أو كنص حر)؟
+    const { probe, tx, got } = probeAttempt(segs, r.text, ctx, v.name, r.meanConfidence);
     results[results.length - 1].probe = probe;
+    results[results.length - 1].tx = tx;
+    results[results.length - 1].got = got;
     results[results.length - 1].score = got + r.meanConfidence / 100;
     const rn = probe.cands.best('recipient_name');
     const nameClean = !rn || (rn.evidence[0] && !/[A-Za-z]/.test(rn.evidence[0]));
@@ -76,8 +90,10 @@ async function ocrImageVariants(buffer, ctx, { label = 'image', page = 1 } = {})
   // بعض التصاميم تجعل Tesseract (PSM 3) يتجاهل عمود التسميات الفاتحة: نعيد القراءة كسطور كاملة (PSM 6)
   const top = [...results].sort((a, b) => b.score - a.score)[0];
   const labelCount = (x) => (x && x.probe ? Object.keys(x.probe.byField || {}).length : 0);
-  const hasParty = (x) => x && x.probe && ['recipient_name', 'recipient_account', 'recipient_iban', 'recipient_account_last4'].some((f) => x.probe.cands.has(f));
-  if (top && (labelCount(top) < 3 || !hasParty(top)) && Date.now() - ctx.started < ctx.limits.timeBudgetMs) {
+  const hasParty = (x) => x && x.probe && ['recipient_name', 'recipient_account', 'recipient_iban', 'recipient_account_last4'].some((f) => x.probe.cands.has(f) || (x.tx && x.tx.cands.has(f)));
+  // نص حر مقروء بوضوح (رسالة SMS مثلًا) لا يحتاج قراءة سطرًا بسطر
+  const textComplete = top && top.got >= 3 && hasParty(top) && top.ocr.meanConfidence >= 75;
+  if (top && !textComplete && (labelCount(top) < 3 || !hasParty(top)) && Date.now() - ctx.started < ctx.limits.timeBudgetMs) {
     // نبدأ بالنسخة القياسية، وإن لم يظهر المستلم نجرب نسخة ثانية (لقطات الوضع الداكن خصوصًا)
     const pref = info.dark ? ['plain', 'standard', 'inverted'] : ['standard', 'plain', 'inverted'];
     const order = pref.map((n) => results.find((x) => x.variant === n)).filter(Boolean);
@@ -86,10 +102,9 @@ async function ocrImageVariants(buffer, ctx, { label = 'image', page = 1 } = {})
       if (Date.now() - ctx.started > ctx.limits.timeBudgetMs) break;
       const r = await ocr.recognize(base.buffer, { psm: '6' });
       const segs = r.segments.map((s) => ({ ...s, page }));
-      const probe = parseStructured(segs, { referenceDate: ctx.referenceDate, srcTag: `ocr:${base.variant}_lines` });
-      const got = ['amount', 'recipient_name', 'recipient_account_last4', 'recipient_iban', 'recipient_account'].filter((f) => probe.cands.has(f)).length;
+      const { probe, tx, got } = probeAttempt(segs, r.text, ctx, `${base.variant}_lines`, r.meanConfidence);
       ctx.timings[`ocr_${label}_${base.variant}_psm6`] = r.ms;
-      const entry = { variant: `${base.variant}_psm6`, ocr: r, segments: segs, buffer: base.buffer, probe, score: got + r.meanConfidence / 100 + 0.01 * Object.keys(probe.byField || {}).length };
+      const entry = { variant: `${base.variant}_psm6`, ocr: r, segments: segs, buffer: base.buffer, probe, tx, got, score: got + r.meanConfidence / 100 + 0.01 * Object.keys(probe.byField || {}).length };
       results.push(entry);
       if (hasParty(entry)) break;
     }
@@ -101,11 +116,10 @@ async function ocrImageVariants(buffer, ctx, { label = 'image', page = 1 } = {})
       const rot = await rotateBuffer(results[0].buffer, angle);
       const r = await ocr.recognize(rot);
       const segs = r.segments.map((s) => ({ ...s, page }));
-      const probe = parseStructured(segs, { referenceDate: ctx.referenceDate, srcTag: `ocr:rot${angle}` });
-      const got = ['amount', 'recipient_name', 'recipient_account_last4'].filter((f) => probe.cands.has(f)).length;
+      const { probe, tx, got } = probeAttempt(segs, r.text, ctx, `rot${angle}`, r.meanConfidence);
       const score = got + r.meanConfidence / 100;
       if (score > best.score + 0.5) {
-        results.unshift({ variant: `rot${angle}`, ocr: r, segments: segs, buffer: rot, probe, score });
+        results.unshift({ variant: `rot${angle}`, ocr: r, segments: segs, buffer: rot, probe, tx, got, score });
         ctx.document.rotation_corrected = angle;
         break;
       }
@@ -120,12 +134,27 @@ function parseAmountReading(text) {
   const { toAsciiDigits } = require('../utils/text');
   let s = toAsciiDigits(String(text || '')).replace(/[^\d.,\s]/g, ' ').trim();
   s = s.replace(/(\d)\s+([.,]\d{1,2})(?!\d)/g, '$1$2'); // «80 .00» -> «80.00»
-  // رقم مفرد في بداية السطر يليه رقم آخر = رمز الريال مقروءًا رقمًا («3 20» = 20)
-  s = s.replace(/^\d\s+(?=\d)/, '');
-  if (!/[.,]\d/.test(s)) s = s.replace(/^(\d{2,6})\s(\d{2})$/, '$1.$2'); // «80 00» -> «80.00»
+  s = s.replace(/(\d{1,3})[.,](\d{3})[.,]?\s*(\d{2})(?!\d)/, '$1,$2.$3'); // «1.250. 75» -> «1,250.75»
+  s = s.replace(/[.,]+(?=\s|$)/g, '').trim(); // نقاط/فواصل معلّقة في الأطراف
+  // مجموعات أرقام تفصلها مسافات: نقبل فقط الأنماط المفهومة، وإلا فالقراءة ملتبسة (قد تكون «1 20» = 120)
+  const tokens = s.split(/\s+/).filter(Boolean);
+  const isDec = (t) => /[.,]\d{1,2}$/.test(t);
+  if (tokens.length === 3) {
+    // رمز الريال مقروءًا رقمًا + المبلغ + الكسور: «3 80 00»
+    if (/^\d$/.test(tokens[0]) && /^\d{2,6}$/.test(tokens[1]) && /^\d{2}$/.test(tokens[2])) s = `${tokens[1]}.${tokens[2]}`;
+    else return null;
+  } else if (tokens.length === 2) {
+    if (/^\d{1,6}$/.test(tokens[0]) && /^\d{2}$/.test(tokens[1]) && tokens[0].length >= 2) s = `${tokens[0]}.${tokens[1]}`; // «80 00»
+    else if (/^\d$/.test(tokens[0]) && isDec(tokens[1])) s = tokens[1]; // «3 80.00»: رمز الريال + مبلغ بكسور
+    else return null;
+  } else if (tokens.length > 3) return null;
   const found = findAmountsInLine(s).filter((a) => a.minor > 0 && a.digitCount <= 9);
   const pick = found.find((a) => a.hasDecimal) || found.find((a) => a.digitCount >= 2);
   return pick ? pick.value : null;
+}
+
+function toAsciiDigitsSafe(t) {
+  return require('../utils/text').toAsciiDigits(String(t || ''));
 }
 
 // المبلغ يُكتب غالبًا بخط كبير بجانب رمز الريال الجديد؛ نقصّ سطره بعرض الصورة ونكبّره ونقرؤه
@@ -147,7 +176,20 @@ async function readAmountLine(results, cands, ctx) {
         }
       }
     }
-    if (!seg || digitsIn(seg.text) < 2) return;
+    // رسالة نصية بلا تسمية «المبلغ»: نأخذ السطر الذي فيه عملة وأرقام (مثل «حوالة ... بـ50 SR»)
+    const smsLine = !seg;
+    if (!seg) {
+      const CUR = /(?:\bSAR\b|\bSR\b|ر\.?\s?س|ريال)/i;
+      for (const x of results) {
+        const hit = (x.segments || []).find((sg) => sg.bbox && CUR.test(sg.text) && digitsIn(sg.text) >= 1 && digitsIn(sg.text) <= 12);
+        if (hit) {
+          src = x;
+          seg = hit;
+          break;
+        }
+      }
+    }
+    if (!seg || digitsIn(seg.text) < 1) return;
     const { bbox } = seg;
     const meta = await sharp(src.buffer).metadata();
     const h = Math.max(8, bbox.y1 - bbox.y0);
@@ -156,7 +198,21 @@ async function readAmountLine(results, cands, ctx) {
     // نقص حول القيمة فقط (مع هامش لرمز العملة) حتى لا تدخل تسمية «Amount/المبلغ» في نفس الصف
     const left = Math.max(0, Math.round(bbox.x0 - h * 1.4));
     const width = Math.max(8, Math.min(meta.width - left, Math.round(bbox.x1 - bbox.x0 + h * 2.8)));
+    const segDigits = toAsciiDigitsSafe(seg.text).replace(/\D/g, '');
+    const consistent = (v) => {
+      const vd = String(v).replace(/\.00$/, '').replace(/\D/g, '');
+      return vd.length > 0 && (segDigits.includes(vd) || (vd.includes(segDigits) && segDigits.length >= 2) || (segDigits.length === vd.length + 1 && segDigits.startsWith(vd)));
+    };
+    // القيم التي وجدتها محاولات OCR الأخرى قبل هذه المرحلة: القراءة القوية يجب أن ترتبط بإحداها
+    const dg = (v) => String(v).replace(/\.00$/, '').replace(/\D/g, '');
+    const prior = cands.all('amount').map((c) => dg(c.value));
+    const related = (v) => {
+      const a = dg(v);
+      if (!prior.length) return true;
+      return prior.some((b) => a === b || (b.length === a.length + 1 && b.startsWith(a)) || (a.length === b.length + 1 && a.startsWith(b)) || (b.length === a.length - 2 && a.startsWith(b)));
+    };
     const reads = [];
+    const strong = new Set();
     let i = 0;
     for (const target of [110, 170]) {
       const scale = Math.max(0.8, Math.min(4, target / h));
@@ -170,15 +226,45 @@ async function readAmountLine(results, cands, ctx) {
         .extend({ top: 24, bottom: 24, left: 24, right: 24, background: '#ffffff' })
         .png()
         .toBuffer();
-      for (const mode of ['digits', 'line']) {
+      // وضع الأرقام فقط يقرأ الحروف العربية أرقامًا: لا نستخدمه على سطر رسالة فيه كلمات
+      for (const mode of smsLine ? ['line'] : ['digits', 'line']) {
         if (Date.now() - ctx.started > ctx.limits.timeBudgetMs) break;
         const r = mode === 'digits' ? await ocr.recognizeDigits(buf) : await ocr.recognize(buf, { psm: '7' });
         const value = parseAmountReading(r.text);
         reads.push({ text: r.text.slice(0, 40), value });
-        if (value) cands.add('amount', value, Math.min(0.8, 0.45 + (r.meanConfidence || 0) / 300), `ocr:amount_line_${i++}`, r.text.slice(0, 60));
+        if (!value) continue;
+        // في سطر الرسالة: القراءة يجب أن تتسق مع أرقام السطر الأصلي (وإلا فهي من قصاصة خاطئة)
+        if (smsLine && (!consistent(value) || !related(value))) {
+          reads[reads.length - 1].rejected = true;
+          continue;
+        }
+        // «بـ65» مقروءة صراحة بحرف الباء: دليل قوي، وقراءة «655» في النسخ الأخرى أثر للحرف نفسه
+        const withBa = r.text.match(/ب\s*ـ?\s*([0-9\u0660-\u0669][0-9\u0660-\u0669.,٫٬]*)/);
+        const baValue0 = withBa && mode === 'line' ? parseAmountReading(withBa[1]) : null;
+        const baValue = baValue0 && (!smsLine || consistent(baValue0)) && related(baValue0) ? baValue0 : null;
+        if (baValue) {
+          cands.add('amount', baValue, 0.9, `ocr:amount_line_ba_${i++}`, r.text.slice(0, 60));
+          strong.add(baValue);
+        } else cands.add('amount', value, Math.min(0.8, 0.45 + (r.meanConfidence || 0) / 300), `ocr:amount_line_${i++}`, r.text.slice(0, 60));
       }
     }
     ctx.document.amount_line_reads = reads;
+    // حذف أثر «بـ» المقروءة 5: نفس الأرقام + خمسة زائدة في آخرها (65 → 655، 7.50 → 7.505)
+    const digitsOf = (v) => String(v).replace(/\.00$/, '').replace(/\D/g, '');
+    for (const sv of strong) {
+      const d = digitsOf(sv);
+      const n = cands.drop('amount', (c) => {
+        if (strong.has(c.value)) return false;
+        const cd = digitsOf(c.value);
+        // أثر الباء (65 → 655) أو كسور ضائعة من نفس الرقم (1,250.75 → 1,250)
+        return (cd.length === d.length + 1 && cd.startsWith(d)) || cd === `${d}05` || (/\.\d[1-9]|\.[1-9]/.test(sv) && cd.length === d.length - 2 && d.startsWith(cd));
+      });
+      if (n) {
+        ctx.document.amount_ba_artifact_dropped = (ctx.document.amount_ba_artifact_dropped || 0) + n;
+        // القراءة الكاملة رأت نفس الأرقام (مع أثر الحرف): هذا تأكيد من قراءة كاملة لا مجرد إعادة قراءة
+        cands.add('amount', sv, 0.5, 'ocr:full_read_corrected', `artifact_removed:${n}`);
+      }
+    }
   } catch (err) {
     ctx.warnings.push('amount_line_failed');
   }
@@ -229,17 +315,20 @@ function crossValidateNames(pdfCands, ocrCands, cands) {
   }
 }
 
-function decideStatus({ isReceipt, receiptScore, cls, resolved, warnings }) {
+function decideStatus({ isReceipt, receiptScore, cls, resolved, warnings, statusFromSkeleton = null }) {
   const reasons = [...cls.review_reasons];
   const amount = resolved.amount;
   if (!isReceipt) return { status: 'invalid', reasons: ['not_a_receipt'] };
   if (!amount) reasons.push('amount_missing');
   else if (amount.confidence < 0.6) reasons.push('amount_low_confidence');
+  // مبلغ لم يأتِ إلا من إعادة قراءة سطر المبلغ (لم تؤكده أي قراءة كاملة للصورة): لا يُحتسب تلقائيًا
+  else if (amount.source && String(amount.source).split('+').every((x) => /^ocr:amount_line/.test(x))) reasons.push('amount_reread_only');
   else if (amount.conflict) reasons.push('amount_conflict');
   if (resolved.recipient_iban && resolved.recipient_iban.value && !ibanChecksumValid(resolved.recipient_iban.value)) reasons.push('recipient_iban_invalid');
   if (receiptScore < 0.55) reasons.push('receipt_uncertain');
   const ts = resolved.transaction_status && resolved.transaction_status.value;
   if (ts && ['rejected', 'cancelled', 'pending'].includes(ts)) reasons.push(`transaction_${ts}`);
+  if (statusFromSkeleton) reasons.push('status_uncertain');
   if (warnings.includes('time_budget_exceeded')) reasons.push('partial_processing');
   let status = cls.status;
   const blocking = reasons.filter((r) => !/^transaction_/.test(r));
@@ -362,9 +451,11 @@ async function extractReceipt(input) {
       if (results[0]) {
         ocrCands.merge(results[0].probe.cands);
         for (const r of results.slice(1)) ocrCands.merge(r.probe.cands, { weight: 0.85 });
-        raw.ocr_text = results[0].ocr.text;
-        const tx = parseTextual(raw.ocr_text, { referenceDate: ctx.referenceDate, srcTag: 'ocr_lines', baseConf: 0.5 });
-        ocrCands.merge(tx.cands);
+        // سطور مصححة الاتجاه، وكل محاولة تصوّت كنص حر أيضًا (الأفضل بوزن كامل) — ضروري لرسائل SMS
+        raw.ocr_text = results[0].segments.length ? results[0].segments.map((x) => x.text).join('\n') : results[0].ocr.text;
+        results.forEach((r, i) => {
+          if (r.tx) ocrCands.merge(r.tx.cands, { weight: i === 0 ? 1 : 0.85 });
+        });
         ctx.document.ocr_confidence = Number(results[0].ocr.meanConfidence.toFixed(1));
         ctx.document.best_variant = results[0].variant;
         // المبلغ غير مؤكد (مفقود أو ضعيف أو تتنافس عليه قيم مختلفة): نعيد قراءة سطره وحده
@@ -390,6 +481,14 @@ async function extractReceipt(input) {
   if (profile) profile.apply(cands, textForSignals);
   const st = detectStatus(textForSignals);
   if (st && st !== 'completed') cands.add('transaction_status', st, 0.9, 'keywords');
+  // نص OCR فقط: كلمة رفض/إلغاء بنقاط مزاحة. تُسجَّل الحالة ويذهب الإيصال للمراجعة (لا يُحتسب ولا يُفقد)
+  if (!st && ctx.document.text_source === 'ocr') {
+    const sk = detectStatusSkeleton(textForSignals);
+    if (sk) {
+      cands.add('transaction_status', sk, 0.6, 'keywords_skeleton');
+      ctx.document.status_from_skeleton = sk;
+    }
+  }
 
   // ===== المرحلة 7: نموذج الرؤية (اختياري وبموافقة صريحة) =====
   let resolved = cands.resolve();
@@ -426,7 +525,7 @@ async function extractReceipt(input) {
 
   // ===== المرحلة 9: التصنيف =====
   const cls = classify(resolved, recipients, { nameQuality, settings: input.classificationSettings || {} });
-  const decision = decideStatus({ isReceipt, receiptScore, cls, resolved, warnings: ctx.warnings });
+  const decision = decideStatus({ isReceipt, receiptScore, cls, resolved, warnings: ctx.warnings, statusFromSkeleton: ctx.document.status_from_skeleton || null });
 
   const lang = detectLanguage(textForSignals);
   const val = (f) => (resolved[f] ? resolved[f].value : null);

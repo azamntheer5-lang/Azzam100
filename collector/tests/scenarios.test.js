@@ -241,7 +241,10 @@ test('المبالغ في الصور: رمز الريال المقروء رقم�
   assert.equal(parseAmountReading('£120.00'), '120.00');
   assert.equal(parseAmountReading('8 0 .00'), null, 'غامضة (رقم أم رمز؟): لا صوت بدل صوت خاطئ');
   assert.equal(parseAmountReading('#80 00'), '80.00');
-  assert.equal(parseAmountReading('3 20'), '20.00', 'الرقم المفرد في البداية رمز عملة');
+  assert.equal(parseAmountReading('3 20'), null, 'ملتبسة (320 أم 20؟): لا صوت');
+  assert.equal(parseAmountReading('1 1 20'), null, 'لا يتحول 120 إلى 20');
+  assert.equal(parseAmountReading('3 80 00'), '80.00');
+  assert.equal(parseAmountReading('SR ب1,250.75'), '1250.75');
   assert.equal(parseAmountReading('3 00'), null, 'الكسور وحدها ليست مبلغًا');
   assert.equal(parseAmountReading('00'), null);
   // مبلغ الحوالة الصفري يُرفض من كل المصادر
@@ -261,4 +264,46 @@ test('إعادة التفريغ: الأصل لا يصير نسخة مكررة م
   assert.deepEqual(assessDuplicate({ ...pdf, duplicate_of: null }, [img]), { decision: 'duplicate', of: 'img', reason: 'same_reference' });
   assert.deepEqual(diffPatch({ amount: 120 }, { amount: '120.00' }), {});
   assert.ok(diffPatch({ amount: 120 }, { amount: '20.00' }).amount);
+});
+
+test('لقطات رسائل SMS: أخطاء OCR الشائعة في النص الحر', () => {
+  const { parseTextual, detectStatusSkeleton } = require('../src/parsers/textual');
+  const r = (t) => parseTextual(t).cands.resolve();
+  // ضياع التطويل: «ل4401:الاسم» = «لـ4401;الاسم»، و«ب50» تسمية مبلغ
+  const a = r('حوالة داخلية صادرة ب50 SR\nمن7704\nل4401:هند القحطاني\n26/12/10 14:05');
+  assert.equal(a.amount.value, '50.00');
+  assert.equal(a.recipient_account_last4.value, '4401');
+  assert.equal(a.recipient_name.value, 'هند القحطاني');
+  assert.equal(a.sender_account_last4.value, '7704');
+  // ضياع «لـ» كلها داخل رسالة تحويل
+  assert.equal(r('حوالة داخلية صادرة SR 50\nمن7704\n(4401:هند القحطاني').recipient_account_last4.value, '4401');
+  // خارج رسائل التحويل لا يُقرأ «XXXX:اسم» مستلمًا
+  assert.equal(r('شراء عبر نقاط البيع\nبـ50 SR\n4401:هند القحطاني').recipient_name, undefined);
+  // «الحساب:» و«Account:» تتبع الطرف المذكور قبلها
+  const b = r('Outgoing local transfer\nFrom: ****7704\nTo: ريم ناصر\nAccount: ****6603');
+  assert.equal(b.recipient_account_last4.value, '6603');
+  assert.equal(b.sender_account_last4.value, '7704');
+  // «To:» مقروءة «0:» بعد سطر المرسل مباشرة
+  assert.equal(r('From: ****8805\n0: هند سالم القحطاني').recipient_name.value, 'هند سالم القحطاني');
+  // نقاط مزاحة: «تم رفض» → «بم رقص» تُكتشف بهيكل الكلمة، ولا إنذار على رسالة عادية
+  assert.equal(detectStatusSkeleton('بم رقص الجوالة الداحلية'), 'rejected');
+  assert.equal(detectStatusSkeleton('تم الغاء العملية'), 'cancelled');
+  assert.equal(detectStatusSkeleton('حوالة داخلية صادرة ب50 نوره خالد'), null);
+});
+
+test('التصنيف: اسم مبتور يشبه مسجلًا لا يُحكم بأنه «مستلم آخر»', () => {
+  const { classify } = require('../src/classification/classify');
+  const reg = [
+    { key: 'hind', display_name: 'هند', full_name: 'هند عبدالله سالم القحطاني', aliases: ['هند'], accounts: [{ kind: 'account', value: '000000000000004401', last4: '4401', confirmed: true }] },
+  ];
+  const partial = classify({ recipient_name: { value: 'عبدالله سالم القحطاني', confidence: 0.9 } }, reg);
+  assert.equal(partial.status, 'needs_review');
+  assert.deepEqual(partial.suggestions, ['hind']);
+  const other = classify({ recipient_name: { value: 'ساره محمد القحطاني', confidence: 0.9 } }, reg);
+  assert.equal(other.status, 'other_recipient');
+  // قراءة بديلة للاسم تساند آخر 4 أرقام لنفس الشخص فقط
+  const alt = classify({ recipient_name: { value: 'ى ح عبدالله', confidence: 0.7, alternatives: [{ value: 'هند القحطاني', confidence: 0.62 }] }, recipient_account_last4: { value: '4401', confidence: 0.9 } }, reg);
+  assert.equal(alt.category, 'hind');
+  const altOnly = classify({ recipient_name: { value: 'ى ح', confidence: 0.7, alternatives: [{ value: 'هند القحطاني', confidence: 0.62 }] } }, reg);
+  assert.notEqual(altOnly.status, 'auto_classified', 'البديل وحده بلا رقم حساب لا يصنّف');
 });

@@ -116,6 +116,10 @@ function classify(fields, recipients, { nameQuality = 1, settings = {} } = {}) {
   if (!recip.last4 && recip.iban) recip.last4 = recip.iban.slice(-4);
   if (!recip.last4 && recip.account) recip.last4 = recip.account.slice(-4);
 
+  // قراءات بديلة للاسم (من نسخ OCR أخرى): تُستخدم فقط كقرينة مساندة مع آخر 4 أرقام لنفس الشخص
+  const altNames = (fields.recipient_name && Array.isArray(fields.recipient_name.alternatives) ? fields.recipient_name.alternatives : [])
+    .filter((a) => a && a.value && a.value !== recip.name && (a.confidence || 0) >= 0.4)
+    .map((a) => a.value);
   const sender = { name: v('sender_name'), iban: v('sender_iban'), account: v('sender_account'), last4: v('sender_account_last4') };
 
   const evaluations = reg.map((R) => {
@@ -132,7 +136,14 @@ function classify(fields, recipients, { nameQuality = 1, settings = {} } = {}) {
     let level = 0;
     let reason = null;
     // قرينة اسمية مستقلة: الاسم الكامل، أو الاسم الأول (أحد الأسماء البديلة)، أو تطابق معظم الكلمات، أو اسم مخفي متوافق
-    const nameSupport = ne.full || ne.first || ne.overlap >= 0.66 || ev.masked;
+    let nameSupport = ne.full || ne.first || ne.overlap >= 0.66 || ev.masked;
+    if (!nameSupport && ev.last4 && altNames.length) {
+      const alt = altNames.map((n) => nameEvidence(n, R)).find((x) => x.full || x.first || x.overlap >= 0.66);
+      if (alt) {
+        nameSupport = true;
+        ev.alt_name_support = true;
+      }
+    }
     if (ev.iban) [level, reason] = [1, 'exact_recipient_iban'];
     else if (ev.account) [level, reason] = [2, 'exact_recipient_account'];
     else if (ev.last4 && nameSupport) [level, reason] = [3, 'masked_account_with_name'];
@@ -204,6 +215,15 @@ function classify(fields, recipients, { nameQuality = 1, settings = {} } = {}) {
   if (weakLast4.length || weakAlias.length) {
     result.review_reasons.push(weakLast4.length ? 'last4_only' : 'alias_only');
     result.suggestions = [...new Set([...weakLast4, ...weakAlias].map((e) => e.key))];
+    return result;
+  }
+
+  // اسم مبتور يشارك شخصًا مسجلًا كلمتين أو أكثر (مثل «عبدالله سالم القحطاني» من «هند عبدالله سالم القحطاني»):
+  // لا نحكم بأنه «مستلم آخر» — قد يكون أول الاسم ضاع في القراءة. يذهب للمراجعة مع اقتراح.
+  const partial = evaluations.filter((e) => e.name && e.name.tokens.length >= 2 && Math.round(e.name.overlap * e.name.tokens.length) >= 2 && e.name.overlap >= 0.66);
+  if (partial.length) {
+    result.review_reasons.push('recipient_partial_name');
+    result.suggestions = partial.map((e) => e.key);
     return result;
   }
 

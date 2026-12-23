@@ -31,6 +31,9 @@ export const TX_STATUS = { completed: 'ناجحة', pending: 'معلقة', rejec
 export const REASONS = {
   amount_missing: 'المبلغ غير موجود',
   amount_low_confidence: 'المبلغ غير واضح',
+  status_uncertain: 'قد تكون العملية مرفوضة أو ملغاة — تحقق',
+  recipient_partial_name: 'اسم المستلم مقروء جزئيًا ويشبه أحد المسجلين',
+  amount_reread_only: 'المبلغ من قراءة مقرّبة فقط — تأكد منه',
   amount_conflict: 'تعارض في قراءة المبلغ',
   recipient_iban_invalid: 'الآيبان غير صحيح (فشل التحقق)',
   receipt_uncertain: 'غير مؤكد أنه إيصال',

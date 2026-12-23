@@ -1,7 +1,7 @@
 // لوحة «إدارة الحوالات» — v4
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, COLLECTOR_URL, BUCKET } from './config.js';
 import { icon } from './icons.js';
-import { esc, maskAccount, CATEGORY_LABELS, STATUS_LABELS, TX_STATUS, REASONS, FIELD_LABELS, sourceLabel, fmtDateTime, fmtDate, timeAgo, amountText, toCsv, NA, UNCLEAR } from './format.js';
+import { esc, maskAccount, CATEGORY_LABELS, STATUS_LABELS, TX_STATUS, REASONS, FIELD_LABELS, sourceLabel, fmtDateTime, fmtDate, timeAgo, amountText, toCsv, NA, UNCLEAR } from './format.js?v=4.4';
 import { RECIPIENT_KEYS, PERIODS, periodTotal, lastResets, formatMinor, isCountable, minorOf, categoryStats } from './totals.js?v=4.2';
 import { openModal, confirmDialog, toast, copyText, beep, closeTopModal } from './ui.js';
 import { bindLongPress, openViewer, closeViewer, isViewerOpen, renderPdfThumb } from './preview.js';

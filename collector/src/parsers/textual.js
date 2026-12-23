@@ -18,7 +18,7 @@ function looksLikeLabel(val) {
 const FEE_RE = /^(?:اجمالي\s*)?(?:رسوم|الرسوم|عموله|العموله|ضريبه|الضريبه|vat|fee|fees|charges?|commission)(?=$|[^A-Za-z\u0621-\u064A])/i;
 const BAL_RE = /^(?:الرصيد|رصيد|available\s*balance|balance)(?=$|[^A-Za-z\u0621-\u064A])/i;
 const TOTAL_RE = /^(?:الاجمالي|اجمالي|المبلغ\s*الاجمالي|total)(?=$|[^A-Za-z\u0621-\u064A])/i;
-const AMOUNT_LABEL_RE = /(?:^|\s)(?:مبلغ\s*(?:الحواله|التحويل)?|المبلغ|بمبلغ|بقيمه|بـ|ب\s|amount|transfer\s*amount|of)\s*:?/i;
+const AMOUNT_LABEL_RE = /(?:^|\s)(?:مبلغ\s*(?:الحواله|التحويل)?|المبلغ|بمبلغ|بقيمه|بـ|ب\s|ب(?=\d)|amount|transfer\s*amount|of)\s*:?/i;
 
 const STATUS_RULES = [
   { status: 'rejected', re: /(مرفوض|رفض|فشل|فشلت|لم\s*تتم|غير\s*ناجح|declined|rejected|failed|unsuccessful)/i },
@@ -26,6 +26,19 @@ const STATUS_RULES = [
   { status: 'pending', re: /(قيد\s*(?:التنفيذ|المعالجه|الانتظار|المراجعه)|معلق|بانتظار|pending|processing|in\s*progress|scheduled|مجدول)/i },
   { status: 'completed', re: /(ناجح|تمت\s*العمليه|تم\s*التحويل|تم\s*بنجاح|تم\s*الارسال|تم\s*ارسال|تم\s*تنفيذ|completed|successful|success|done|sent)/i },
 ];
+
+// OCR يزيح نقاط الحروف («تم رفض» → «بم رقص»)؛ نطابق هيكل الكلمة بلا نقاط لحالتي الرفض والإلغاء فقط.
+// تطابق الهيكل وحده قرينة أضعف: يُرسل الإيصال للمراجعة بدل احتسابه أو إسقاطه.
+const SKELETON_STATUS = [
+  { status: 'rejected', words: ['RFC', 'ALRFC', 'BALRFC', 'MRFWC', 'MRFWCO', 'FSL', 'FSLB', 'BFSL'] },
+  { status: 'cancelled', words: ['ALEAA', 'MLEB', 'MLEA', 'MLEAO', 'ALEBB', 'ALEBO'] },
+];
+function detectStatusSkeleton(text) {
+  const { rasm } = require('../utils/text');
+  const tokens = new Set(rasm(String(text || '')).split(' '));
+  for (const r of SKELETON_STATUS) if (r.words.some((w) => tokens.has(w))) return r.status;
+  return null;
+}
 
 function detectStatus(text) {
   const s = normalizeForMatch(text);
@@ -46,18 +59,41 @@ function parseTextual(rawText, { referenceDate = null, srcTag = 'text', baseConf
   const cands = new Candidates();
   const text = cleanText(rawText);
   const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  // نص رسالة تحويل بنكية (SMS أو لقطة شاشة لها): يسمح بقراءة سطر «XXXX;الاسم» حتى لو ضاعت «لـ» في OCR
+  // آخر طرف ذُكر (مستلم/مرسل): سطر «الحساب: *5502» أو «Account: ****6603» يتبع الطرف الذي قبله
+  let lastParty = null;
+  const isTransferSms = /(?:حوال[هة]|تحويل)\s*(?:داخلي[هة]|محلي[هة]|سريع[هة]|فوري[هة]|دولي[هة])?\s*(?:صادر[هة]|وارد[هة])/.test(text);
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const norm = normalizeForMatch(line);
 
     // المستلم بصيغة «لـ ...» (الأهلي، ساب، الراجحي): «لـ7862;فرح فهد العصيمي» أو «لـ عائشه ...»
-    let m = line.match(/^(?:لـ|ل\s+|لـ\s*)\s*(\*?\d{3,4})?\s*[;؛:,،\-]?\s*(.*)$/);
+    // OCR يسقط التطويل كثيرًا: «ل4401:الاسم» = «لـ4401;الاسم»
+    let m = line.match(/^(?:لـ|ل\s+|لـ\s*|ل(?=\*?\d))\s*(\*?\d{3,4})?\s*[;؛:,،\-]?\s*(.*)$/);
+    // داخل رسالة تحويل: سطر يبدأ بأربعة أرقام ثم فاصل ثم اسم (ضاعت «لـ» كلها في OCR)
+    if (!m && isTransferSms) {
+      const g = line.match(/^[(\[]?\s*(\d{4})\s*[;؛:,،]\s*([\u0621-\u064A][\u0621-\u064A\s]+)$/);
+      if (g && !lines.slice(0, i).some((l) => new RegExp(`^لـ?\\s*\\*?${g[1]}`).test(l))) m = [line, g[1], g[2]];
+    }
     if (m && (m[1] || m[2]) && !/^ل(?:حساب|صالح)/.test(line)) {
       if (m[1]) cands.add('recipient_account_last4', m[1].replace('*', '').slice(-4), baseConf, srcTag, line);
       const nm = cleanPersonName(m[2] || '');
       if (nm && isLikelyPersonName(nm)) cands.add('recipient_name', nm, baseConf, srcTag, line);
+      lastParty = 'recipient';
       continue;
+    }
+    // «To:» مقروءة «0:» أو «:0» بجوار اسم عربي (OCR يخلط الاتجاه) — فقط بعد سطر المرسل مباشرة
+    if (lastParty === 'sender') {
+      const t = line.match(/^(?::\s*)?(?:T[o0]|[oO0])\s*:?\s*([\u0621-\u064A][\u0621-\u064A\s]+)$/) || line.match(/^:\s*[oO0]\s+([\u0621-\u064A][\u0621-\u064A\s]+)$/);
+      if (t) {
+        const nm = cleanPersonName(t[1]);
+        if (nm && isLikelyPersonName(nm)) {
+          cands.add('recipient_name', nm, baseConf * 0.9, srcTag, line);
+          lastParty = 'recipient';
+          continue;
+        }
+      }
     }
     // «إلى: ...» / «المستفيد: ...»
     m = line.match(/^(?:الى|إلى|المستفيد|اسم المستفيد|المستلم|اسم المستلم|لصالح|to|beneficiary(?:\s*name)?|recipient(?:\s*name)?|receiver)(?=[\s:：\-\d*])\s*[:：\-]?\s*(.+)$/i);
@@ -75,6 +111,7 @@ function parseTextual(rawText, { referenceDate = null, srcTag = 'text', baseConf
         if (nm && isLikelyPersonName(nm)) cands.add('recipient_name', nm, baseConf, srcTag, line);
         else if (/\*/.test(val)) cands.add('recipient_name_masked', val, baseConf * 0.9, srcTag, line);
       }
+      lastParty = 'recipient';
       continue;
     }
     // حساب المستفيد: «لحساب *0121» / «إلى حساب SA..» / «الآيبان SA...»
@@ -111,6 +148,26 @@ function parseTextual(rawText, { referenceDate = null, srcTag = 'text', baseConf
       } else {
         const nm = cleanPersonName(val);
         if (nm && isLikelyPersonName(nm)) cands.add('sender_name', nm, baseConf * 0.95, srcTag, line);
+      }
+      lastParty = 'sender';
+      continue;
+    }
+    // «الحساب: *5502» / «Account: ****6603» / «رقم الحساب: ...» → للطرف المذكور قبله مباشرة
+    m = line.match(/^(?:الحساب|حساب|رقم الحساب|account(?:\s*(?:no\.?|number))?|a\/c|acc(?:t)?\.?)\s*[:：\-]\s*(.+)$/i);
+    if (m && lastParty) {
+      const val = m[1].trim();
+      const ib = findIbans(val).filter((x) => !x.masked);
+      const accts = findAccountNumbers(val);
+      const p = lastParty;
+      if (ib.length) {
+        cands.add(`${p}_iban`, ib[0].value, ib[0].valid ? 0.95 : 0.5, srcTag, line);
+        cands.add(`${p}_account_last4`, ib[0].last4, 0.9, srcTag, line);
+      } else if (accts.length) {
+        cands.add(`${p}_account`, accts[0].value, baseConf, srcTag, line);
+        cands.add(`${p}_account_last4`, accts[0].last4, baseConf, srcTag, line);
+      } else {
+        const d = val.match(/^[*xX•\s]*(\d{3,4})$/);
+        if (d) cands.add(`${p}_account_last4`, d[1].slice(-4), baseConf, srcTag, line);
       }
       continue;
     }
@@ -165,4 +222,5 @@ function parseTextual(rawText, { referenceDate = null, srcTag = 'text', baseConf
   return { cands, lines };
 }
 
-module.exports = { parseTextual, detectStatus, detectType, ibanChecksumValid };
+module.exports = {
+  detectStatusSkeleton, parseTextual, detectStatus, detectType, ibanChecksumValid };
