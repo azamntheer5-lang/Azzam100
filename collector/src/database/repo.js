@@ -89,9 +89,44 @@ async function getReceiptByMessageId(messageId) {
   return check(await db.from('receipts').select('*').eq('message_id', messageId).maybeSingle(), 'get receipt by message');
 }
 
+// أعمدة ترحيل v5 قد لا تكون أُضيفت بعد في القاعدة الحية: نسقطها ونكمل بدل أن يتوقف الاستلام
+const V5_RECEIPT_COLUMNS = ['sender_category', 'note', 'note_source', 'note_at', 'note_history', 'purpose'];
+const missingColumns = new Set();
+function isMissingColumn(err) {
+  const msg = String((err && (err.message || err.details)) || '');
+  return (err && (err.code === 'PGRST204' || err.code === '42703')) || /column .* does not exist|Could not find the '.*' column/i.test(msg);
+}
+function missingColumnName(err) {
+  const msg = String((err && (err.message || '')) || '');
+  const m = msg.match(/'([a-z_0-9]+)' column/i) || msg.match(/column (?:[a-z_]+\.)?"?([a-z_0-9]+)"? (?:of relation [^ ]+ )?does not exist/i);
+  return m ? m[1] : null;
+}
+function withoutMissing(row) {
+  const out = { ...row };
+  for (const c of missingColumns) delete out[c];
+  return out;
+}
+async function writeTolerant(fn, row, what) {
+  let r = withoutMissing(row);
+  for (let i = 0; i < V5_RECEIPT_COLUMNS.length + 1; i++) {
+    const res = await fn(r);
+    if (!res.error || !isMissingColumn(res.error)) return res;
+    const col = missingColumnName(res.error);
+    const drop = col && col in r ? [col] : V5_RECEIPT_COLUMNS.filter((c) => c in r);
+    if (!drop.length) return res;
+    drop.forEach((c) => missingColumns.add(c));
+    log.warn(`${what}: أعمدة v5 غير موجودة بعد (${drop.join(', ')}) — طبّق 002_people_notes.sql`);
+    r = withoutMissing(r);
+  }
+  return fn(r);
+}
+function schemaV5Ready() {
+  return !V5_RECEIPT_COLUMNS.some((c) => missingColumns.has(c));
+}
+
 async function insertReceipt(row) {
   const db = getDb();
-  const res = await db.from('receipts').insert(row).select('*').single();
+  const res = await writeTolerant((r) => db.from('receipts').insert(r).select('*').single(), row, 'insert receipt');
   if (res.error && res.error.code === '23505' && row.message_id) {
     return getReceiptByMessageId(row.message_id); // سباق: أُدخل من نسخة أخرى
   }
@@ -100,7 +135,40 @@ async function insertReceipt(row) {
 
 async function updateReceipt(id, patch) {
   const db = getDb();
-  return check(await db.from('receipts').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', id).select('*').single(), 'update receipt');
+  return check(await writeTolerant((r) => db.from('receipts').update(r).eq('id', id).select('*').single(), { ...patch, updated_at: new Date().toISOString() }, 'update receipt'), 'update receipt');
+}
+
+// ===== ملاحظات الردود (v5) =====
+async function insertNote(row) {
+  const db = getDb();
+  const res = await db.from('receipt_notes').upsert(row, { onConflict: 'message_id', ignoreDuplicates: true }).select('*');
+  if (res.error) {
+    if (/receipt_notes/.test(res.error.message || '') || res.error.code === '42P01' || res.error.code === 'PGRST205') {
+      log.warn('receipt_notes غير موجود بعد — طبّق 002_people_notes.sql');
+      return null;
+    }
+    check(res, 'insert note');
+  }
+  return (res.data && res.data[0]) || null;
+}
+
+async function pendingNotesFor(messageId) {
+  const db = getDb();
+  const res = await db.from('receipt_notes').select('*').eq('quoted_message_id', messageId).is('applied_at', null).order('wa_timestamp', { ascending: true });
+  if (res.error) return [];
+  return res.data || [];
+}
+
+async function markNoteApplied(id, receiptId) {
+  const db = getDb();
+  const res = await db.from('receipt_notes').update({ applied_at: new Date().toISOString(), receipt_id: receiptId }).eq('id', id);
+  if (res.error) log.warn('mark note', res.error.message);
+}
+
+async function getPayee(key) {
+  const db = getDb();
+  const res = await db.from('payees').select('*').eq('key', key).maybeSingle();
+  return res.error ? null : res.data;
 }
 
 // مرشحو التكرار: نفس البصمة، نفس المرجع، أو نفس المبلغ في نافذة زمنية قريبة، أو صور حديثة لها dHash
@@ -285,6 +353,11 @@ module.exports = {
   getReceiptByMessageId,
   insertReceipt,
   updateReceipt,
+  insertNote,
+  pendingNotesFor,
+  markNoteApplied,
+  getPayee,
+  schemaV5Ready,
   findDuplicateCandidates,
   uploadOriginal,
   downloadOriginal,

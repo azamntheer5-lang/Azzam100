@@ -14,7 +14,7 @@ function urlFor(base, db) {
   return u.toString();
 }
 
-async function createTestDb() {
+async function createTestDb(opts = {}) {
   const base = process.env.TEST_PG_URL;
   if (!base) return null;
   const name = `itest_${Date.now()}_${Math.floor(Math.random() * 1e4)}`;
@@ -29,6 +29,7 @@ async function createTestDb() {
     await c.query(fs.readFileSync(path.join(__dirname, 'supabase_stubs.sql'), 'utf8'));
     await c.query(fs.readFileSync(path.join(ROOT, 'supabase', 'schema.sql'), 'utf8'));
     await c.query(fs.readFileSync(path.join(ROOT, 'supabase', 'migrations', '001_v4_upgrade.sql'), 'utf8'));
+    if (opts.v5 !== false) await c.query(fs.readFileSync(path.join(ROOT, 'supabase', 'migrations', '002_people_notes.sql'), 'utf8'));
   } catch (err) {
     await c.end();
     throw err;

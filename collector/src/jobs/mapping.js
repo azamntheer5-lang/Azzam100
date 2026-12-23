@@ -10,6 +10,7 @@ const EDITABLE_FIELDS = [
   'sender_name',
   'recipient_name',
   'recipient_category',
+  'sender_category',
   'amount',
   'currency_code',
   'fees',
@@ -47,6 +48,7 @@ function extractionToPatch(result) {
     review_reasons: r.review_reasons || [],
     suggested_categories: r.suggested_categories || [],
     recipient_category: r.recipient_category || null,
+    sender_category: r.sender_category || null,
     classification_reason: r.classification_reason || null,
     sender_name: r.sender_name || '',
     recipient_name: r.recipient_name,
@@ -83,6 +85,7 @@ function extractionToPatch(result) {
       document: result.document,
       vision: result.vision,
       classification: result.classification ? { evidence: result.classification.evidence, confidence: result.classification.confidence } : null,
+      sender_classification: result.sender_classification || null,
       alternatives: Object.fromEntries(Object.entries(result.fields || {}).filter(([, v]) => v.alternatives && v.alternatives.length).map(([k, v]) => [k, v.alternatives.slice(0, 3)])),
     },
     // أعمدة النسخة السابقة (للتوافق)

@@ -31,7 +31,7 @@
   };
 
   function pk(table) {
-    return ['recipients', 'app_settings'].includes(table) ? 'key' : 'id';
+    return ['recipients', 'app_settings', 'payees'].includes(table) ? 'key' : 'id';
   }
 
   class Q {

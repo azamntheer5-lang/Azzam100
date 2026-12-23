@@ -87,6 +87,40 @@ function createHandler({ whatsapp, leader }) {
       return { ok: true, queued };
     },
 
+    // تصنيف المرسل للإيصالات الموجودة من الحقول المحفوظة (بدون إعادة قراءة الصور)
+    // + إعادة تفريغ مباشرة للإيصالات غير المصنفة لمستلم مسجل (مثل حوالة لعلاء قبل إضافته)
+    'POST /api/receipts/reclassify-people': async (body, user) => {
+      const { classifySender } = require('../classification/classify');
+      const db = getDb();
+      const sel = await db.from('receipts').select('id,status,sender_name,sender_iban,sender_account,sender_account_last4,sender_category,recipient_category,manual_fields,review_reasons,legacy').is('deleted_at', null).limit(5000);
+      if (sel.error && /sender_category/.test(sel.error.message || '')) throw httpError(409, 'apply_migration_002_first');
+      const rows = repo.check(sel, 'reclassify select');
+      const registry = await repo.loadRegistry();
+      let senders = 0;
+      let requeued = 0;
+      const stamp = new Date().toISOString().slice(0, 16);
+      for (const r of rows) {
+        if (r.status === 'processing') continue;
+        const manual = new Set(r.manual_fields || []);
+        if (!manual.has('sender_category')) {
+          const sc = classifySender(r, registry);
+          if ((sc.category || null) !== (r.sender_category || null)) {
+            await repo.updateReceipt(r.id, { sender_category: sc.category });
+            senders += 1;
+          }
+        }
+        // حوالات لمستلم لم يكن مسجلًا وقتها: تُعاد معالجتها لتأخذ التصنيف الجديد (لا تمس اليدوي)
+        const unassigned = ['other_recipient', 'needs_review'].includes(r.status) && (!r.recipient_category || r.recipient_category === 'other') && !manual.has('recipient_category') && !r.legacy;
+        if (unassigned && body.reprocess !== false) {
+          const { created } = await repo.enqueueJob({ jobKey: `reprocess:${r.id}:people:${stamp}`, type: 'reprocess', payload: { receipt_id: r.id, mode: 'apply', actor: user.email }, receiptId: r.id });
+          if (created) requeued += 1;
+        }
+      }
+      await repo.audit(user.email, 'reclassify_people', 'receipts', null, { senders, requeued });
+      worker.wake();
+      return { ok: true, scanned: rows.length, senders_updated: senders, reprocess_queued: requeued };
+    },
+
     'POST /api/receipts/apply-proposal': async (body, user) => {
       const ids = (Array.isArray(body.ids) ? body.ids : [body.id]).map(String).filter((x) => UUID_RE.test(x)).slice(0, 500);
       if (!ids.length) throw httpError(400, 'invalid_id');

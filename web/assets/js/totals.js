@@ -114,12 +114,13 @@ export function formatMinor(minor, currency = 'SAR') {
 export function categoryStats(receipts, opts) {
   const out = {};
   const live = receipts.filter((r) => !r.deleted_at && r.status !== 'duplicate');
-  for (const k of RECIPIENT_KEYS) {
+  for (const k of (opts && opts.keys) || RECIPIENT_KEYS) {
     const mine = live.filter((r) => r.recipient_category === k && r.status !== 'needs_review' && r.status !== 'processing');
     const month = periodTotal(receipts, k, 'month', opts);
     out[k] = { count: mine.length, month_minor: month.minor, month_count: month.count, new: mine.filter((r) => !r.acknowledged_at).length };
   }
-  const other = live.filter((r) => r.status === 'other_recipient' || (r.recipient_category === 'other' && r.status !== 'needs_review'));
+  // الحوالات الصادرة من أحد أفراد الفريق تُعرض تحت «المرسلة» له، لا هنا
+  const other = live.filter((r) => (r.status === 'other_recipient' || (r.recipient_category === 'other' && r.status !== 'needs_review')) && !r.sender_category);
   out.other = { count: other.length, minor: other.reduce((a, r) => a + (minorOf(r) || 0), 0), new: other.filter((r) => !r.acknowledged_at).length };
   const review = live.filter((r) => ['needs_review', 'failed', 'processing'].includes(r.status) || r.proposed_extraction_flag);
   out.review = { count: review.length, minor: review.reduce((a, r) => a + (minorOf(r) || 0), 0), new: review.filter((r) => !r.acknowledged_at).length };

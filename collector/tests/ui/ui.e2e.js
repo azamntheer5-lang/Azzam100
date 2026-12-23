@@ -329,6 +329,102 @@ const weekCard = (page) => page.locator('.pcard').nth(1).locator('.amount');
     });
   }
 
+  // ===== v5: المرسل والمستلم، المدير المالي «علاء»، المختصون، الملاحظات =====
+  const v5 = seed(base);
+  const R5 = (o) => ({ ...v5.tables.receipts[0], id: o.id, file_path: null, receipt_type: 'text', raw_text: 'حوالة', reference_number: null, recipient_account_last4: null, sender_account_last4: null, transaction_status: null, field_confidence: { amount: 0.95 }, note: null, note_source: null, purpose: null, sender_category: null, ...o, amount_minor: Math.round(Number(o.amount) * 100) });
+  v5.tables.recipients.forEach((r) => (r.role = 'member'));
+  v5.tables.recipients.push({ key: 'alaa', display_name: 'علاء', full_name: 'Ali Hamad Saleh Noman', full_name_variants: [], aliases: ['علاء'], sort_order: 5, allow_alias_only: false, role: 'manager' });
+  v5.tables.payees = [];
+  v5.tables.receipts.push(
+    R5({ id: 'n1', status: 'auto_classified', recipient_category: 'alaa', sender_category: 'nawaf', amount: '987.55', sender_name: 'نواف سالم الحربي', recipient_name: 'Ali Hamad Saleh Noman' }),
+    R5({ id: 's1', status: 'other_recipient', recipient_category: 'other', sender_category: 'alaa', amount: '400.00', sender_name: 'Ali Hamad Saleh Noman', recipient_name: 'سارة محمد القحطاني', recipient_account_last4: '5521', note: 'جلسات شهر 12', note_source: 'reply', purpose: 'specialist' }),
+    R5({ id: 's2', status: 'other_recipient', recipient_category: 'other', sender_category: 'alaa', amount: '250.50', sender_name: 'Ali Hamad Saleh Noman', recipient_name: 'ساره محمد القحطانى' }),
+    R5({ id: 's3', status: 'other_recipient', recipient_category: 'other', sender_category: 'alaa', amount: '60.00', sender_name: 'Ali Hamad Saleh Noman', recipient_name: 'مؤسسة النور للتموينات', note: 'مع صاحب البقاله', note_source: 'reply', purpose: 'grocery' }),
+    R5({ id: 's4', status: 'other_recipient', recipient_category: 'other', sender_category: 'alaa', amount: '3000.00', sender_name: 'Ali Hamad Saleh Noman', recipient_name: 'خالد سعد الحربي', note: 'ايجار الشقه', note_source: 'reply', purpose: 'rent' }),
+    R5({ id: 's5', status: 'auto_classified', recipient_category: 'farah', sender_category: 'alaa', amount: '100.00', sender_name: 'Ali Hamad Saleh Noman', recipient_name: 'فرح فهد عايد العصيمي' }),
+    R5({ id: 's6', status: 'other_recipient', recipient_category: 'other', sender_category: 'alaa', amount: '999.00', sender_name: 'Ali Hamad Saleh Noman', recipient_name: 'سارة محمد القحطاني', transaction_status: 'rejected' })
+  );
+  const { page: p5, ctx: c5 } = await newPage(browser, base, v5);
+  await login(p5);
+
+  await check('v5: بطاقة لكل شخص فيها المستلم والمرسل، وعلاء «المدير المالي»', async () => {
+    assert.equal(await p5.locator('.rcard[data-key="alaa"] .role').innerText(), 'المدير المالي');
+    assert.match(await p5.locator('.rcard[data-key="alaa"] .total').innerText(), /987\.55/);
+    // علاء أرسل 400 + 250.50 + 60 + 3000 + 100 = 3,810.50 (المرفوضة لا تُحتسب)
+    assert.match(await p5.locator('.rcard[data-key="alaa"] .sent-line').innerText(), /3,810\.50/);
+    assert.match(await p5.locator('.rcard[data-key="nawaf"] .sent-line').innerText(), /987\.55/);
+    // فرح استلمت 100 من علاء + إيصالها الأصلي
+    assert.match(await p5.locator('.rcard[data-key="farah"] .total').innerText(), /1,350\.75/);
+    // حوالات علاء للخارج لا تظهر كتنبيه «مستلم ليس من الفريق»
+    const banner = await p5.locator('.alert-banner').innerText().catch(() => '');
+    assert.ok(!/سارة|الحربي|التموينات/.test(banner), banner);
+  });
+
+  await check('v5: الضغط على الشخص يظهر «المستلمة» و«المرسلة»، ونواف مرسل والمستلم علاء', async () => {
+    await p5.locator('.rcard[data-key="nawaf"]').click();
+    await p5.waitForSelector('.dcard.sent');
+    await p5.locator('.dcard.sent').click();
+    assert.match(await p5.locator('.dcard.sent .amount').innerText(), /987\.55/);
+    const titles = await p5.locator('.receipt .badge').allInnerTexts();
+    assert.ok(titles.some((t) => /علاء/.test(t)) && titles.some((t) => /من نواف/.test(t)), titles.join('|'));
+    await p5.locator('.rcard[data-key="nawaf"]').click(); // إلغاء الاختيار
+  });
+
+  await check('v5: علاء ← المرسلة ← المختصون ← المختص ← إيصالاته (مع الإجماليات)', async () => {
+    await p5.locator('.rcard[data-key="alaa"]').click();
+    await p5.locator('.dcard.sent').click();
+    await p5.waitForSelector('.bcard');
+    const spec = p5.locator('.bcard[data-kind="specialist"]');
+    assert.match(await spec.innerText(), /650\.50/);
+    assert.match(await spec.innerText(), /1 مختص/);
+    assert.match(await p5.locator('.bcard[data-kind="expense"]').innerText(), /3,060\.00/);
+    assert.match(await p5.locator('.bcard[data-kind="team"]').innerText(), /100\.00/);
+    await p5.screenshot({ path: path.join(SHOTS, 'v5-alaa-sent-buckets.png'), fullPage: true });
+    await spec.click();
+    await p5.waitForSelector('.payee');
+    assert.equal(await p5.locator('.payee').count(), 1, 'سارة/ساره بصيغتين = مختصة واحدة');
+    assert.match(await p5.locator('.payee').first().innerText(), /650\.50/);
+    await p5.locator('.payee-main').first().click();
+    await p5.waitForTimeout(200);
+    assert.equal(await p5.locator('.list .receipt').count(), 3, 'إيصالان محتسبان + المرفوض (يظهر ولا يُحتسب)');
+    assert.match(await p5.locator('.crumbs').innerText(), /علاء.*المرسلة.*المختصين.*سارة/s);
+    await p5.screenshot({ path: path.join(SHOTS, 'v5-alaa-specialist-receipts.png'), fullPage: true });
+  });
+
+  await check('v5: تغيير نوع الجهة بزر واحد يُحفظ ويحدّث الإجماليات', async () => {
+    await p5.locator('.kind-switch [data-kind="expense"]').first().click();
+    await p5.waitForTimeout(200);
+    const saved = await p5.evaluate(() => window.__APP_STATE__.payees.map((p) => p.kind));
+    assert.deepEqual(saved, ['expense']);
+    await p5.locator('.crumb[data-level="dir"]').click();
+    assert.match(await p5.locator('.bcard[data-kind="specialist"]').innerText(), /0\.00/);
+    assert.match(await p5.locator('.bcard[data-kind="expense"]').innerText(), /3,710\.50/);
+    // إعادة
+    await p5.locator('.bcard[data-kind="expense"]').click();
+    const sara = p5.locator('.payee', { hasText: 'القحطان' });
+    await sara.locator('[data-kind="specialist"]').click();
+    await p5.locator('.crumb[data-level="dir"]').click();
+    assert.match(await p5.locator('.bcard[data-kind="specialist"]').innerText(), /650\.50/);
+  });
+
+  await check('v5: الملاحظة (رد في المجموعة) تظهر على الإيصال، والتعديل اليدوي يُحفظ', async () => {
+    await p5.locator('.bcard[data-kind="expense"]').click();
+    const rent = p5.locator('.receipt', { hasText: 'ايجار الشقه' });
+    assert.match(await rent.locator('.note').innerText(), /رد في المجموعة/);
+    assert.match(await rent.innerText(), /إيجار/);
+    await p5.locator('.receipt[data-id="s3"] [data-act="edit"]').click();
+    await p5.fill('#e-note', 'مقاضي البيت');
+    await p5.click('[data-save]');
+    await p5.waitForTimeout(300);
+    const r = await p5.evaluate(() => window.__APP_STATE__.receipts.find((x) => x.id === 's3'));
+    assert.equal(r.note, 'مقاضي البيت');
+    assert.equal(r.note_source, 'manual');
+    assert.ok(r.manual_fields.includes('note'));
+    assert.equal(r.status, 'other_recipient', 'الحوالة الصادرة تبقى «لجهة خارجية» ولا تتحول للمراجعة');
+    assert.deepEqual(p5.errors, []);
+  });
+  await c5.close();
+
   await check('لا أخطاء JavaScript في الصفحة', async () => {
     assert.deepEqual(p1.errors, []);
     assert.deepEqual(p2.errors, []);

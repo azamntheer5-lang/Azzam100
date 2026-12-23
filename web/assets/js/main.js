@@ -1,8 +1,9 @@
 // لوحة «إدارة الحوالات» — v4
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, COLLECTOR_URL, BUCKET } from './config.js';
-import { icon } from './icons.js';
-import { esc, maskAccount, CATEGORY_LABELS, STATUS_LABELS, TX_STATUS, REASONS, FIELD_LABELS, sourceLabel, fmtDateTime, fmtDate, timeAgo, amountText, toCsv, NA, UNCLEAR } from './format.js?v=4.4';
-import { RECIPIENT_KEYS, PERIODS, periodTotal, lastResets, formatMinor, isCountable, minorOf, categoryStats } from './totals.js?v=4.2';
+import { icon } from './icons.js?v=5.0';
+import { esc, maskAccount, CATEGORY_LABELS, STATUS_LABELS, TX_STATUS, REASONS, FIELD_LABELS, sourceLabel, fmtDateTime, fmtDate, timeAgo, amountText, toCsv, NA, UNCLEAR } from './format.js?v=5.0';
+import { RECIPIENT_KEYS, PERIODS, lastResets, formatMinor, isCountable, minorOf, categoryStats } from './totals.js?v=5.0';
+import { isCountableSent, directionTotal, resetKey, sentGroups, bucketTotals, payeeKeyOf, BUCKETS, PURPOSE_LABELS, KIND_LABELS } from './people.js?v=5.0';
 import { openModal, confirmDialog, toast, copyText, beep, closeTopModal } from './ui.js';
 import { bindLongPress, openViewer, closeViewer, isViewerOpen, renderPdfThumb } from './preview.js';
 
@@ -13,6 +14,11 @@ const collectorUrl = TEST ? TEST.collectorUrl : COLLECTOR_URL;
 
 const LIST_COLUMNS =
   'id,message_id,receipt_type,status,legacy,sender_name,recipient_name,recipient_name_raw,recipient_category,classification_reason,needs_review,review_reasons,suggested_categories,amount,amount_minor,currency_code,fees,balance,transaction_date,transaction_time,transaction_at,received_at,created_at,sender_bank,recipient_bank,recipient_account,recipient_iban,recipient_account_last4,sender_account_last4,reference_number,transaction_type,transaction_status,field_confidence,field_sources,manual_fields,excluded_from_totals,deleted_at,duplicate_of,duplicate_reason,file_path,mime_type,page_count,proposed_at,acknowledged_at,raw_text,extraction_method,quality_score,updated_at';
+// أعمدة v5 (بعد ترحيل 002): إن لم تكن موجودة تعمل اللوحة كما كانت
+const V5_COLUMNS = ',sender_category,note,note_source,note_at,note_history,purpose,sender_iban,sender_account';
+function listColumns() {
+  return S.v5 ? LIST_COLUMNS + V5_COLUMNS : LIST_COLUMNS;
+}
 
 const S = {
   session: null,
@@ -24,7 +30,12 @@ const S = {
   system: {},
   realtime: 'connecting',
   lastSync: null,
-  selected: null, // ghazwa | farah | aisha | nawaf | other | review | null (الكل)
+  selected: null, // مفتاح شخص | other | review | null (الكل)
+  dir: 'received', // received | sent — للشخص المختار
+  bucket: null, // specialist | expense | team | other — تفصيل المرسلة (للمدير المالي)
+  payee: null, // مفتاح الجهة المستلمة المختارة
+  payees: [],
+  v5: true,
   filters: { q: '', from: '', to: '', bank: '', type: '', status: '', sort: 'received_desc', showFilters: false },
   limit: 30,
   prefs: JSON.parse(localStorage.getItem('prefs.v4') || '{}'),
@@ -40,6 +51,21 @@ function tz() {
 }
 function totalsOpts() {
   return { now: new Date(), timeZone: tz(), weekStart: Number(S.settings.week_start ?? 0), resets: lastResets(S.resets), policy: S.settings.late_receipt_policy || 'received_date' };
+}
+// الأشخاص المسجلون (الفريق + المدير المالي) من قاعدة البيانات، لا قائمة ثابتة
+function peopleKeys() {
+  const act = S.recipients.filter((r) => r.is_active !== false).map((r) => r.key);
+  return act.length ? act : RECIPIENT_KEYS;
+}
+function isManager(key) {
+  const r = S.recipients.find((x) => x.key === key);
+  return Boolean(r && r.role === 'manager');
+}
+function memberKeys() {
+  return peopleKeys().filter((k) => !isManager(k));
+}
+function payeesMap() {
+  return Object.fromEntries(S.payees.map((p) => [p.key, p]));
 }
 function recipientLabel(key) {
   const r = S.recipients.find((x) => x.key === key);
@@ -74,14 +100,16 @@ async function q(promise, what) {
 }
 
 async function loadAll() {
-  const [receipts, recipients, accounts, resets, settings, system] = await Promise.all([
-    q(sb.from('receipts').select(LIST_COLUMNS).order('received_at', { ascending: false }).limit(2000), 'receipts'),
+  const [receipts, recipients, accounts, resets, settings, system, payees] = await Promise.all([
+    loadReceipts(),
     q(sb.from('recipients').select('*').order('sort_order'), 'recipients'),
     q(sb.from('recipient_accounts').select('*').order('created_at'), 'recipient_accounts'),
     q(sb.from('period_resets').select('*').order('reset_at', { ascending: false }).limit(500), 'period_resets'),
     q(sb.from('app_settings').select('key,value,updated_by'), 'app_settings'),
     q(sb.from('system_status').select('*'), 'system_status'),
+    sb.from('payees').select('*').then((r) => (r.error ? [] : r.data || [])),
   ]);
+  S.payees = payees;
   S.receipts = receipts;
   S.recipients = recipients;
   S.accounts = accounts;
@@ -95,8 +123,18 @@ async function loadAll() {
   S.lastSync = new Date().toISOString();
 }
 
+async function loadReceipts() {
+  const { data, error } = await sb.from('receipts').select(listColumns()).order('received_at', { ascending: false }).limit(2000);
+  if (error && S.v5 && /does not exist|column/i.test(error.message || '')) {
+    S.v5 = false; // ترحيل 002 لم يُطبق بعد
+    return loadReceipts();
+  }
+  if (error) throw new Error(`receipts: ${error.message}`);
+  return data || [];
+}
+
 async function refreshReceipt(id) {
-  const { data } = await sb.from('receipts').select(LIST_COLUMNS).eq('id', id).maybeSingle();
+  const { data } = await sb.from('receipts').select(listColumns()).eq('id', id).maybeSingle();
   const i = S.receipts.findIndex((r) => r.id === id);
   if (data) {
     if (i >= 0) S.receipts[i] = data;
@@ -135,6 +173,11 @@ function subscribe() {
       S.recipients = await q(sb.from('recipients').select('*').order('sort_order'), 'recipients');
       scheduleRender();
     })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'payees' }, async () => {
+      const r = await sb.from('payees').select('*');
+      if (!r.error) S.payees = r.data || [];
+      scheduleRender();
+    })
     .on('postgres_changes', { event: '*', schema: 'public', table: 'recipient_accounts' }, async () => {
       S.accounts = await q(sb.from('recipient_accounts').select('*').order('created_at'), 'accounts');
       scheduleRender();
@@ -157,7 +200,7 @@ function subscribe() {
 // ===== التنبيهات =====
 function maybeAlert(r) {
   if (!r || r.acknowledged_at || notified.has(r.id)) return;
-  const isOther = r.status === 'other_recipient';
+  const isOther = r.status === 'other_recipient' && !r.sender_category; // حوالة صادرة من الفريق ليست حالة شاذة
   const isReview = r.status === 'needs_review';
   if (!isOther && !isReview) return;
   notified.add(r.id);
@@ -180,9 +223,19 @@ function inSelected(r) {
   if (r.deleted_at) return false;
   if (!s) return true;
   if (s === 'review') return ['needs_review', 'failed', 'processing'].includes(r.status) || Boolean(r.proposed_at);
-  if (s === 'other') return r.status === 'other_recipient' || (r.recipient_category === 'other' && r.status !== 'needs_review');
+  if (s === 'other') return (r.status === 'other_recipient' || (r.recipient_category === 'other' && r.status !== 'needs_review')) && !r.sender_category;
+  if (S.dir === 'sent') {
+    if (r.sender_category !== s || ['duplicate', 'invalid', 'processing'].includes(r.status)) return false;
+    if (S.payee) return payeeKeyOf(r, peopleKeys()) === S.payee;
+    if (S.bucket) return (currentKinds.get(payeeKeyOf(r, peopleKeys())) || 'other') === S.bucket;
+    return true;
+  }
   return r.recipient_category === s && !['needs_review', 'failed', 'processing', 'other_recipient'].includes(r.status);
 }
+
+// نوع كل جهة في العرض الحالي (يُحسب مرة لكل رسم)
+let currentKinds = new Map();
+let currentGroups = [];
 
 function filtered() {
   const f = S.filters;
@@ -190,7 +243,7 @@ function filtered() {
   let rows = S.receipts.filter(inSelected);
   if (needle) {
     rows = rows.filter((r) =>
-      [r.sender_name, r.recipient_name, r.recipient_name_raw, r.reference_number, r.amount, r.sender_bank, r.recipient_bank, r.recipient_account_last4, r.raw_text && r.raw_text.slice(0, 300)]
+      [r.sender_name, r.recipient_name, r.recipient_name_raw, r.reference_number, r.amount, r.sender_bank, r.recipient_bank, r.recipient_account_last4, r.note, r.purpose && PURPOSE_LABELS[r.purpose], r.raw_text && r.raw_text.slice(0, 300)]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(needle))
     );
@@ -252,16 +305,16 @@ function headerHtml() {
 }
 
 function bannerHtml(stats) {
-  const others = S.receipts.filter((r) => !r.deleted_at && r.status === 'other_recipient' && !r.acknowledged_at);
+  const others = S.receipts.filter((r) => !r.deleted_at && r.status === 'other_recipient' && !r.acknowledged_at && !r.sender_category);
   if (!others.length) return '';
   const r = others[0];
   return `<section class="alert-banner" role="alert">
     ${icon('triangle-alert', 20)}
     <div class="grow">
-      <b>${others.length === 1 ? 'وصل إيصال لمستلم ليس من الأربعة' : `وصلت ${others.length} إيصالات لمستلمين ليسوا من الأربعة`}</b>
+      <b>${others.length === 1 ? 'وصل إيصال لمستلم ليس من الفريق' : `وصلت ${others.length} إيصالات لمستلمين ليسوا من الفريق`}</b>
       <div class="muted">${esc(amountText(r.amount, r.currency_code) || UNCLEAR)} — ${esc(r.recipient_name_raw || r.recipient_name || UNCLEAR)}${r.recipient_account_last4 ? ` — حساب ••${esc(r.recipient_account_last4)}` : ''}</div>
       <div class="actions">
-        ${RECIPIENT_KEYS.map((k) => `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="${k}">نقل إلى ${esc(recipientLabel(k))}</button>`).join('')}
+        ${peopleKeys().map((k) => `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="${k}">نقل إلى ${esc(recipientLabel(k))}</button>`).join('')}
         <button class="btn btn-sm btn-ghost" data-act="ack" data-id="${r.id}">${icon('check', 14)} تأكيد أنه لغيرهم</button>
         ${others.length > 1 ? `<button class="btn btn-sm btn-ghost" data-act="select" data-key="other">عرض الكل</button>` : ''}
       </div>
@@ -270,18 +323,23 @@ function bannerHtml(stats) {
 }
 
 function recipientCardsHtml(stats) {
-  const cards = RECIPIENT_KEYS.map((k) => {
-    const st = stats[k];
-    return `<button class="rcard" data-act="select" data-key="${k}" aria-pressed="${S.selected === k}">
+  const opts = totalsOpts();
+  const cards = peopleKeys().map((k) => {
+    const st = stats[k] || { new: 0, count: 0 };
+    const rec = directionTotal(S.receipts, k, 'received', 'month', opts);
+    const sent = directionTotal(S.receipts, k, 'sent', 'month', opts);
+    const mgr = isManager(k);
+    return `<button class="rcard ${mgr ? 'manager' : ''}" data-act="select" data-key="${k}" aria-pressed="${S.selected === k}">
       ${st.new ? `<span class="badge-new num">${st.new}</span>` : ''}
-      <div class="name">${icon('user', 16)}${esc(recipientLabel(k))}</div>
-      <div class="total num">${esc(formatMinor(st.month_minor))}</div>
-      <div class="meta">هذا الشهر · ${st.month_count} إيصال · الكل ${st.count}</div>
+      <div class="name">${icon(mgr ? 'briefcase' : 'user', 16)}${esc(recipientLabel(k))}${mgr ? '<span class="role">المدير المالي</span>' : ''}</div>
+      <div class="total num" title="المستلم هذا الشهر">${esc(formatMinor(rec.minor))}</div>
+      <div class="meta">${icon('arrow-down-left', 12)} مستلم هذا الشهر · ${rec.count} إيصال</div>
+      ${S.v5 ? `<div class="sent-line" title="المرسل هذا الشهر">${icon('arrow-up-right', 12)} مرسل <b class="num">${esc(formatMinor(sent.minor))}</b> · ${sent.count}</div>` : ''}
     </button>`;
   });
   cards.push(`<button class="rcard other" data-act="select" data-key="other" aria-pressed="${S.selected === 'other'}">
       ${stats.other.new ? `<span class="badge-new num">${stats.other.new}</span>` : ''}
-      <div class="name">${icon('users', 16)}غير الأربعة</div>
+      <div class="name">${icon('users', 16)}خارج الفريق</div>
       <div class="total num">${esc(formatMinor(stats.other.minor))}</div>
       <div class="meta">${stats.other.count} إيصال · غير محتسب</div></button>`);
   cards.push(`<button class="rcard review" data-act="select" data-key="review" aria-pressed="${S.selected === 'review'}">
@@ -289,23 +347,95 @@ function recipientCardsHtml(stats) {
       <div class="name">${icon('circle-alert', 16)}بحاجة للمراجعة</div>
       <div class="total num">${stats.review.count}</div>
       <div class="meta">غير محتسب حتى التأكيد</div></button>`);
-  return `<section><div class="section-title"><span>المستلمون</span>${S.selected ? `<button class="btn btn-sm btn-ghost" data-act="select" data-key="">عرض الكل</button>` : ''}</div><div class="recipients">${cards.join('')}</div></section>`;
+  return `<section><div class="section-title"><span>الفريق</span>${S.selected ? `<button class="btn btn-sm btn-ghost" data-act="select" data-key="">عرض الكل</button>` : ''}</div><div class="recipients">${cards.join('')}</div></section>`;
+}
+
+// عند اختيار شخص: بطاقتا «المستلمة» و«المرسلة»
+function directionHtml() {
+  const key = peopleKeys().includes(S.selected) ? S.selected : null;
+  if (!key) return '';
+  if (!S.v5) return '';
+  const opts = totalsOpts();
+  const card = (dir) => {
+    const m = directionTotal(S.receipts, key, dir, 'month', opts);
+    const all = S.receipts.filter((r) => (dir === 'sent' ? r.sender_category === key && isCountableSent(r) : r.recipient_category === key && isCountable(r)));
+    const allMinor = all.filter((r) => (r.currency_code || 'SAR') === 'SAR').reduce((a, r) => a + (minorOf(r) || 0), 0);
+    return `<button class="dcard ${dir}" data-act="dir" data-dir="${dir}" aria-pressed="${S.dir === dir}">
+      <div class="label">${icon(dir === 'sent' ? 'arrow-up-right' : 'arrow-down-left', 16)}${dir === 'sent' ? 'المرسلة' : 'المستلمة'}</div>
+      <div class="amount num">${esc(formatMinor(m.minor))}</div>
+      <div class="small">هذا الشهر · ${m.count} إيصال</div>
+      <div class="small">كل الفترات: <span class="num">${esc(formatMinor(allMinor))}</span> · ${all.length}</div>
+    </button>`;
+  };
+  return `<section><div class="dir-tabs">${card('received')}${card('sent')}</div></section>`;
+}
+
+// تفصيل «المرسلة»: للمدير المالي حسب النوع (المختصون، المصروفات، الفريق)، ولكل جهة إجماليها وإيصالاتها
+function crumbsHtml(key) {
+  const parts = [`<button class="crumb" data-act="crumb" data-level="person">${esc(recipientLabel(key))}</button>`, `<button class="crumb" data-act="crumb" data-level="dir">المرسلة</button>`];
+  if (S.bucket) parts.push(`<button class="crumb" data-act="crumb" data-level="bucket">${esc((BUCKETS.find((b) => b.kind === S.bucket) || {}).label || S.bucket)}</button>`);
+  if (S.payee) {
+    const g = currentGroups.find((x) => x.key === S.payee);
+    parts.push(`<span class="crumb on">${esc(g ? g.name : '…')}</span>`);
+  }
+  return `<nav class="crumbs" aria-label="المسار">${parts.join(`<span class="sep">${icon('chevron-left', 12)}</span>`)}</nav>`;
+}
+
+function payeeRowHtml(g, { canKind }) {
+  const src = { manual: 'يدوي', note: 'من الملاحظة', auto: 'تلقائي', team: '' }[g.kindSource] || '';
+  return `<div class="payee ${S.payee === g.key ? 'on' : ''}">
+    <button class="payee-main" data-act="payee" data-key="${esc(g.key)}">
+      <div class="pname">${icon(g.kind === 'team' ? 'users' : g.kind === 'specialist' ? 'user' : g.kind === 'expense' ? 'wallet' : 'circle-help', 15)}<span>${esc(g.name)}</span>${g.last4 ? `<span class="muted num">•••• ${esc(g.last4)}</span>` : ''}</div>
+      <div class="pamount num">${esc(formatMinor(g.minor))}</div>
+      <div class="small">${g.count} إيصال محتسب${g.total > g.count ? ` · ${g.total - g.count} غير محتسب` : ''}${g.purpose ? ` · ${esc(PURPOSE_LABELS[g.purpose] || g.purpose)}` : ''}${g.last ? ` · آخر حوالة ${esc(fmtDate(new Date(g.last).toISOString(), tz()))}` : ''}</div>
+    </button>
+    ${canKind && g.kind !== 'team' ? `<div class="kind-switch" role="group" aria-label="نوع الجهة">${['specialist', 'expense', 'other'].map((k) => `<button class="btn btn-sm ${g.kind === k ? 'on' : ''}" data-act="payee-kind" data-key="${esc(g.key)}" data-kind="${k}" aria-pressed="${g.kind === k}" title="${g.kind === k && src ? `الحالي (${src})` : ''}">${esc(KIND_LABELS[k])}</button>`).join('')}</div>` : ''}
+  </div>`;
+}
+
+function sentExplorerHtml() {
+  const key = peopleKeys().includes(S.selected) ? S.selected : null;
+  if (!key || S.dir !== 'sent' || !S.v5) return '';
+  const mgr = isManager(key);
+  const groups = currentGroups;
+  let body = '';
+  if (mgr && !S.bucket) {
+    const t = bucketTotals(groups);
+    body = `<div class="buckets">${BUCKETS.filter((b) => b.kind !== 'other' || t.other.payees)
+      .map(
+        (b) => `<button class="bcard ${b.kind === 'specialist' ? 'main' : ''}" data-act="bucket" data-kind="${b.kind}">
+        <div class="label">${icon(b.kind === 'specialist' ? 'user' : b.kind === 'expense' ? 'wallet' : b.kind === 'team' ? 'users' : 'circle-help', 16)}${esc(b.label)}</div>
+        <div class="amount num">${esc(formatMinor(t[b.kind].minor))}</div>
+        <div class="small">${t[b.kind].payees} ${b.kind === 'specialist' ? 'مختص' : 'جهة'} · ${t[b.kind].count} إيصال</div>
+      </button>`
+      )
+      .join('')}</div>`;
+  } else {
+    const list = mgr ? groups.filter((g) => g.kind === S.bucket) : groups;
+    body = list.length ? `<div class="payees">${list.map((g) => payeeRowHtml(g, { canKind: mgr })).join('')}</div>` : `<div class="empty">${icon('list', 24)}<div>لا توجد حوالات هنا</div></div>`;
+  }
+  const hint = mgr ? '<p class="muted" style="font-size:12px;margin:6px 0 0">النوع يُستنتج من الملاحظة (رد على الإيصال في المجموعة) أو من الاسم، ويمكنك تغييره بزر واحد ويُحفظ لكل حوالات نفس الجهة.</p>' : '';
+  const dated = S.filters.from || S.filters.to ? ` <span class="muted" style="font-weight:500">(${esc(S.filters.from || '…')} ← ${esc(S.filters.to || '…')})</span>` : ' <span class="muted" style="font-weight:500">(كل الفترات)</span>';
+  const title = S.bucket ? esc((BUCKETS.find((b) => b.kind === S.bucket) || {}).label) : mgr ? 'تفصيل المرسلة' : 'الجهات المستلمة';
+  return `<section>${crumbsHtml(key)}<div class="section-title"><span>${title}${dated}</span></div>${body}${hint}</section>`;
 }
 
 const PERIOD_LABEL = { day: 'اليوم', week: 'الأسبوع', month: 'الشهر' };
 
 function periodCardsHtml() {
-  const key = RECIPIENT_KEYS.includes(S.selected) ? S.selected : null;
+  const key = peopleKeys().includes(S.selected) ? S.selected : null;
   if (S.selected && !key) return '';
   const opts = totalsOpts();
+  const dir = key && S.v5 ? S.dir : 'received';
+  const rkey = key ? resetKey(key, dir) : null;
   const cards = PERIODS.map((p) => {
     let minor = 0;
     let count = 0;
     let start = null;
     let resetAt = null;
     let others = {};
-    for (const k of key ? [key] : RECIPIENT_KEYS) {
-      const t = periodTotal(S.receipts, k, p, opts);
+    for (const k of key ? [key] : memberKeys()) {
+      const t = directionTotal(S.receipts, k, dir, p, opts);
       minor += t.minor;
       count += t.count;
       start = t.start;
@@ -319,10 +449,11 @@ function periodCardsHtml() {
       <div class="small">${count} إيصال${otherTxt ? ` · عملات أخرى: ${esc(otherTxt)}` : ''}</div>
       <div class="small">بداية الفترة: ${esc(fmtDate(start, tz()))}</div>
       ${key ? `<div class="small">آخر تصفير: ${resetAt ? esc(fmtDateTime(resetAt.toISOString(), tz())) : 'لا يوجد'}</div>
-      <div class="row"><button class="btn btn-sm" data-act="reset" data-key="${key}" data-period="${p}">${icon('rotate-ccw', 14)} تصفير</button>${resetAt ? `<button class="btn btn-sm btn-ghost" data-act="undo-reset" data-key="${key}" data-period="${p}">${icon('undo-2', 14)} تراجع</button>` : ''}</div>` : ''}
+      <div class="row"><button class="btn btn-sm" data-act="reset" data-key="${rkey}" data-period="${p}">${icon('rotate-ccw', 14)} تصفير</button>${resetAt ? `<button class="btn btn-sm btn-ghost" data-act="undo-reset" data-key="${rkey}" data-period="${p}">${icon('undo-2', 14)} تراجع</button>` : ''}</div>` : ''}
     </div>`;
   });
-  return `<section><div class="section-title"><span>${key ? `إجماليات ${esc(recipientLabel(key))}` : 'إجماليات الأربعة'} <span class="muted" style="font-weight:500">(المؤكدة فقط)</span></span></div><div class="periods">${cards.join('')}</div></section>`;
+  const title = key ? `${dir === 'sent' ? 'المرسل من' : 'إجماليات'} ${esc(recipientLabel(key))}` : 'إجماليات الفريق';
+  return `<section><div class="section-title"><span>${title} <span class="muted" style="font-weight:500">(المؤكدة فقط)</span></span></div><div class="periods">${cards.join('')}</div></section>`;
 }
 
 function toolbarHtml() {
@@ -370,11 +501,12 @@ function kvRow(r, label, field, value, { mask = false } = {}) {
 }
 
 function receiptHtml(r) {
-  const st = STATUS_LABELS[r.status] || { t: r.status, c: '' };
-  const countable = isCountable(r);
+  const st = r.status === 'other_recipient' && r.sender_category ? { t: 'صادرة لجهة خارجية', c: 'navy' } : STATUS_LABELS[r.status] || { t: r.status, c: '' };
+  const countable = isCountable(r) || isCountableSent(r);
   const amt = amountText(r.amount, r.currency_code);
-  const isOther = r.status === 'other_recipient';
+  const isOther = r.status === 'other_recipient' && !r.sender_category;
   const isReview = ['needs_review', 'failed'].includes(r.status);
+  const people = peopleKeys();
   const cls = ['receipt', !r.acknowledged_at && (isOther || isReview) ? 'is-new' : '', isOther ? 'is-other' : '', isReview ? 'is-review' : '', r.deleted_at ? 'is-deleted' : ''].join(' ');
   const kindIcon = { image: 'image', pdf: 'file-text', text: 'message-square-text' }[r.receipt_type] || 'file-text';
   const kindTxt = { image: 'صورة', pdf: 'PDF', text: 'نص' }[r.receipt_type] || '';
@@ -395,7 +527,9 @@ function receiptHtml(r) {
           <div class="ramount num ${!amt ? 'uncounted' : isUncertain(r, 'amount') ? 'uncertain' : countable ? '' : 'uncounted'}" ${amt ? `data-copy="${esc(r.amount)}"` : ''} title="اضغط للنسخ">${esc(amt || UNCLEAR)}</div>
           <div class="badges">
             <span class="badge ${st.c}">${esc(st.t)}</span>
-            ${RECIPIENT_KEYS.includes(r.recipient_category) ? `<span class="badge navy">${esc(recipientLabel(r.recipient_category))}</span>` : ''}
+            ${people.includes(r.recipient_category) ? `<span class="badge navy" title="المستلم">${icon('arrow-down-left', 11)} ${esc(recipientLabel(r.recipient_category))}</span>` : ''}
+            ${people.includes(r.sender_category) ? `<span class="badge" title="المرسل">${icon('arrow-up-right', 11)} من ${esc(recipientLabel(r.sender_category))}</span>` : ''}
+            ${r.purpose ? `<span class="badge orange">${esc(PURPOSE_LABELS[r.purpose] || r.purpose)}</span>` : ''}
             ${r.transaction_status && r.transaction_status !== 'completed' ? `<span class="badge red">${esc(TX_STATUS[r.transaction_status] || r.transaction_status)}</span>` : ''}
             ${r.excluded_from_totals ? `<span class="badge">${icon('eye-off', 11)} مستبعد</span>` : ''}
             ${r.proposed_at ? `<span class="badge orange">${icon('sparkles', 11)} مقترح تحديث</span>` : ''}
@@ -413,9 +547,10 @@ function receiptHtml(r) {
         ${r.reference_number ? kvRow(r, 'المرجع', 'reference_number', r.reference_number) : ''}
         ${r.fees ? kvRow(r, 'الرسوم', 'fees', amountText(r.fees, r.currency_code)) : ''}
       </dl>
+      ${r.note ? `<div class="note" title="${esc(r.note_source === 'reply' ? 'رد على الإيصال في المجموعة' : r.note_source === 'caption' ? 'تعليق الصورة عند الإرسال' : 'ملاحظة يدوية')}">${icon('sticky-note', 13)}<span>${esc(r.note)}</span><span class="muted">${esc(r.note_source === 'reply' ? 'رد في المجموعة' : r.note_source === 'caption' ? 'تعليق الصورة' : 'يدوي')}</span></div>` : ''}
       ${reasons.length ? `<div class="reasons">${icon('circle-alert', 13)} ${esc(reasons.join('، '))}</div>` : ''}
       <div class="muted" style="font-size:11px">وصل ${esc(timeAgo(r.received_at || r.created_at))} · ${esc(method)}${quality != null ? ` · ثقة ${quality}%` : ''}</div>
-      ${isOther || isReview ? `<div class="quick-move">${RECIPIENT_KEYS.map((k) => `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="${k}">${esc(recipientLabel(k))}</button>`).join('')}${isReview ? `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="other">غيرهم</button>` : ''}</div>` : ''}
+      ${isOther || isReview ? `<div class="quick-move">${people.map((k) => `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="${k}">${esc(recipientLabel(k))}</button>`).join('')}${isReview ? `<button class="btn btn-sm" data-act="move" data-id="${r.id}" data-to="other">غيرهم</button>` : ''}</div>` : ''}
       <div class="ractions">
         <button class="btn btn-sm" data-act="edit" data-id="${r.id}">${icon('pencil', 14)} تعديل</button>
         <button class="btn btn-sm" data-act="details" data-id="${r.id}">${icon('info', 14)} التفاصيل</button>
@@ -430,14 +565,38 @@ function listHtml(rows) {
   return `<div class="list">${rows.slice(0, S.limit).map(receiptHtml).join('')}</div>${rows.length > S.limit ? `<div class="more"><button class="btn" data-act="more-rows">عرض المزيد (${rows.length - S.limit})</button></div>` : ''}`;
 }
 
+function listTitle() {
+  if (!S.selected) return 'كل الإيصالات';
+  if (!peopleKeys().includes(S.selected)) return CATEGORY_LABELS[S.selected] || recipientLabel(S.selected);
+  if (S.dir !== 'sent') return `إيصالات ${recipientLabel(S.selected)}${S.v5 ? ' المستلمة' : ''}`;
+  if (S.payee) {
+    const g = currentGroups.find((x) => x.key === S.payee);
+    return `حوالات ${recipientLabel(S.selected)} إلى ${g ? g.name : '…'}`;
+  }
+  if (S.bucket) return `${(BUCKETS.find((b) => b.kind === S.bucket) || {}).label || ''} — ${recipientLabel(S.selected)}`;
+  return `إيصالات مرسلة من ${recipientLabel(S.selected)}`;
+}
+
 function render() {
   if (!S.session) return;
-  const stats = categoryStats(S.receipts.map((r) => ({ ...r, proposed_extraction_flag: Boolean(r.proposed_at) })), totalsOpts());
+  const stats = categoryStats(S.receipts.map((r) => ({ ...r, proposed_extraction_flag: Boolean(r.proposed_at) })), { ...totalsOpts(), keys: peopleKeys() });
   updateTitleBadge(stats);
+  // جهات «المرسلة» للشخص المختار (مقيدة بفلتر التاريخ إن وُجد)
+  if (peopleKeys().includes(S.selected) && S.dir === 'sent') {
+    const inRange = (r) => {
+      const d = r.transaction_date || (r.received_at || '').slice(0, 10);
+      return (!S.filters.from || d >= S.filters.from) && (!S.filters.to || d <= S.filters.to);
+    };
+    currentGroups = sentGroups(S.receipts.filter(inRange), S.selected, { peopleKeys: peopleKeys(), payees: payeesMap(), labelOf: recipientLabel });
+    currentKinds = new Map(currentGroups.map((g) => [g.key, g.kind]));
+  } else {
+    currentGroups = [];
+    currentKinds = new Map();
+  }
   const rows = filtered();
   const qFocused = document.activeElement && document.activeElement.id === 'q';
   const caret = qFocused ? document.activeElement.selectionStart : null;
-  app.innerHTML = `${headerHtml()}<main>${bannerHtml(stats)}${recipientCardsHtml(stats)}${periodCardsHtml()}${toolbarHtml()}<section><div class="section-title"><span>${S.selected ? esc(CATEGORY_LABELS[S.selected] || recipientLabel(S.selected)) : 'كل الإيصالات'} <span class="muted num">(${rows.length})</span></span>${S.selected && (stats[S.selected] || {}).new ? `<button class="btn btn-sm btn-ghost" data-act="ack-all">${icon('check', 14)} تعليم الكل كمقروء</button>` : ''}</div>${listHtml(rows)}</section></main>`;
+  app.innerHTML = `${headerHtml()}<main>${bannerHtml(stats)}${recipientCardsHtml(stats)}${directionHtml()}${periodCardsHtml()}${sentExplorerHtml()}${toolbarHtml()}<section><div class="section-title"><span>${esc(listTitle())} <span class="muted num">(${rows.length})</span></span>${S.selected && (stats[S.selected] || {}).new ? `<button class="btn btn-sm btn-ghost" data-act="ack-all">${icon('check', 14)} تعليم الكل كمقروء</button>` : ''}</div>${listHtml(rows)}</section></main>`;
   if (qFocused) {
     const inp = document.getElementById('q');
     inp.focus();
@@ -529,7 +688,7 @@ async function moveReceipt(id, to) {
     ? { recipient_category: 'other', status: 'other_recipient', needs_review: false, acknowledged_at: new Date().toISOString(), manual_fields: addManual(r, ['recipient_category', 'status']) }
     : { recipient_category: to, status: 'confirmed', needs_review: false, acknowledged_at: new Date().toISOString(), manual_fields: addManual(r, ['recipient_category', 'status']) };
   await updateReceipt(id, patch, { quiet: true });
-  toast(to === 'other' ? 'نُقل إلى «غير الأربعة»' : `نُقل إلى ${recipientLabel(to)}`, { action: () => updateReceipt(id, before), actionText: 'تراجع' });
+  toast(to === 'other' ? 'نُقل إلى «خارج الفريق»' : `نُقل إلى ${recipientLabel(to)}`, { action: () => updateReceipt(id, before), actionText: 'تراجع' });
   if (to !== 'other') offerLearning(S.receipts.find((x) => x.id === id), to);
 }
 
@@ -608,7 +767,10 @@ function editDialog(r) {
   };
   const { el, close } = openModal({
     title: 'تعديل الإيصال',
-    body: `<div class="field"><label for="e-cat">التصنيف</label><select id="e-cat">${[...RECIPIENT_KEYS, 'other'].map((k) => `<option value="${k}" ${r.recipient_category === k ? 'selected' : ''}>${esc(k === 'other' ? 'غير الأربعة' : recipientLabel(k))}</option>`).join('')}<option value="" ${!r.recipient_category ? 'selected' : ''}>غير محدد</option></select></div>
+    body: `<div class="grid2"><div class="field"><label for="e-cat">المستلم (التصنيف)</label><select id="e-cat">${[...peopleKeys(), 'other'].map((k) => `<option value="${k}" ${r.recipient_category === k ? 'selected' : ''}>${esc(k === 'other' ? 'خارج الفريق' : recipientLabel(k))}</option>`).join('')}<option value="" ${!r.recipient_category ? 'selected' : ''}>غير محدد</option></select></div>
+      ${S.v5 ? `<div class="field"><label for="e-scat">المرسل من الفريق</label><select id="e-scat"><option value="" ${!r.sender_category ? 'selected' : ''}>ليس من الفريق / غير معروف</option>${peopleKeys().map((k) => `<option value="${k}" ${r.sender_category === k ? 'selected' : ''}>${esc(recipientLabel(k))}</option>`).join('')}</select></div>` : ''}</div>
+      ${S.v5 ? `<div class="grid2"><div class="field"><label for="e-note">ملاحظة (الغرض)</label><input id="e-note" value="${esc(r.note || '')}" placeholder="مثال: ايجار الشقة، البقالة، الكهرباء"></div>
+      <div class="field"><label for="e-purpose">الغرض</label><select id="e-purpose"><option value="">—</option>${Object.entries(PURPOSE_LABELS).map(([k, v]) => `<option value="${k}" ${r.purpose === k ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></div></div>` : ''}
       <div class="grid2">${EDIT_FIELDS.map(fieldHtml).join('')}</div>
       <label class="switch"><span>اعتماد الإيصال كمؤكد (يُحتسب في الإجماليات)</span><input type="checkbox" id="e-confirm" ${r.status === 'confirmed' || r.status === 'auto_classified' ? 'checked' : ''}></label>
       <p class="muted" style="margin:0;font-size:12px">الحقول التي تعدلها تُحمى من الكتابة عليها عند إعادة التفريغ، ويُسجل التعديل في سجل العمليات.</p>`,
@@ -637,8 +799,30 @@ function editDialog(r) {
       patch.recipient_category = cat;
       changed.push('recipient_category');
     }
+    if (S.v5) {
+      const scat = el.querySelector('#e-scat').value || null;
+      if (scat !== (r.sender_category || null)) {
+        patch.sender_category = scat;
+        changed.push('sender_category');
+      }
+      const note = el.querySelector('#e-note').value.trim() || null;
+      if (note !== (r.note || null)) {
+        const at = new Date().toISOString();
+        patch.note = note;
+        patch.note_source = note ? 'manual' : null;
+        patch.note_at = note ? at : null;
+        patch.note_history = [...(Array.isArray(r.note_history) ? r.note_history : []), { text: note || '(حُذفت الملاحظة)', source: 'manual', at }].slice(-50);
+        changed.push('note');
+      }
+      const purpose = el.querySelector('#e-purpose').value || null;
+      if (purpose !== (r.purpose || null)) {
+        patch.purpose = purpose;
+        changed.push('purpose');
+      }
+    }
     const confirmOn = el.querySelector('#e-confirm').checked;
-    if (confirmOn && RECIPIENT_KEYS.includes(cat)) {
+    const outgoing = cat === 'other' && (patch.sender_category !== undefined ? patch.sender_category : r.sender_category);
+    if (confirmOn && peopleKeys().includes(cat)) {
       patch.status = 'confirmed';
       patch.needs_review = false;
       changed.push('status');
@@ -646,7 +830,7 @@ function editDialog(r) {
       patch.status = 'other_recipient';
       patch.needs_review = false;
       changed.push('status');
-    } else if (!confirmOn && ['confirmed', 'auto_classified'].includes(r.status)) {
+    } else if (!confirmOn && ['confirmed', 'auto_classified'].includes(r.status) && !outgoing) {
       patch.status = 'needs_review';
       patch.needs_review = true;
       changed.push('status');
@@ -662,7 +846,7 @@ function editDialog(r) {
     try {
       await updateReceipt(r.id, patch);
       close();
-      if (patch.recipient_category && RECIPIENT_KEYS.includes(patch.recipient_category)) offerLearning(S.receipts.find((x) => x.id === r.id), patch.recipient_category);
+      if (patch.recipient_category && peopleKeys().includes(patch.recipient_category)) offerLearning(S.receipts.find((x) => x.id === r.id), patch.recipient_category);
     } catch {
       /* رسالة الخطأ ظهرت */
     }
@@ -774,7 +958,7 @@ function moreMenu(id) {
     title: 'إجراءات',
     body: `<div style="display:flex;flex-direction:column;gap:8px">
       <button class="btn" data-m="preview">${icon('eye', 16)} معاينة</button>
-      <div class="box"><div class="muted" style="font-size:12px;margin-bottom:6px">نقل إلى</div><div class="quick-move">${RECIPIENT_KEYS.map((k) => `<button class="btn btn-sm" data-m="move" data-to="${k}">${esc(recipientLabel(k))}</button>`).join('')}<button class="btn btn-sm" data-m="move" data-to="other">غير الأربعة</button></div></div>
+      <div class="box"><div class="muted" style="font-size:12px;margin-bottom:6px">نقل إلى</div><div class="quick-move">${peopleKeys().map((k) => `<button class="btn btn-sm" data-m="move" data-to="${k}">${esc(recipientLabel(k))}</button>`).join('')}<button class="btn btn-sm" data-m="move" data-to="other">خارج الفريق</button></div></div>
       <button class="btn" data-m="reextract">${icon('refresh-cw', 16)} إعادة التفريغ</button>
       <button class="btn" data-m="download">${icon('download', 16)} تنزيل الأصل</button>
       <button class="btn" data-m="exclude">${icon(r.excluded_from_totals ? 'eye' : 'eye-off', 16)} ${r.excluded_from_totals ? 'إرجاعه للإجماليات' : 'استبعاده من الإجماليات'}</button>
@@ -803,8 +987,27 @@ function moreMenu(id) {
   });
 }
 
+function resetLabel(key) {
+  const [k, d] = String(key).split('~');
+  return d === 'sent' ? `${recipientLabel(k)} (المرسلة)` : recipientLabel(k);
+}
+
+// تغيير نوع جهة (مختص/مصروف/غير محدد) — يُحفظ ويطبق على كل حوالاتها
+async function setPayeeKind(key, kind) {
+  if (!S.v5) return toast('طبّق ترحيل قاعدة البيانات 002 أولًا');
+  const g = currentGroups.find((x) => x.key === key);
+  const row = { key, display_name: g ? g.name : null, kind, updated_at: new Date().toISOString(), updated_by: S.session.user.email };
+  const { error } = await sb.from('payees').upsert(row, { onConflict: 'key' });
+  if (error) return toast(`تعذر الحفظ: ${error.message}`);
+  const i = S.payees.findIndex((p) => p.key === key);
+  if (i >= 0) S.payees[i] = { ...S.payees[i], ...row };
+  else S.payees.push(row);
+  render();
+  toast(`«${g ? g.name : ''}» = ${KIND_LABELS[kind]}`);
+}
+
 async function doReset(key, period) {
-  const ok = await confirmDialog(`تصفير عداد «${PERIOD_LABEL[period]}» لـ ${recipientLabel(key)} فقط. لن تُحذف أي إيصالات، ولن تتأثر الفترات أو المستلمون الآخرون.`, { title: 'تأكيد التصفير', okText: 'تصفير' });
+  const ok = await confirmDialog(`تصفير عداد «${PERIOD_LABEL[period]}» لـ ${resetLabel(key)} فقط. لن تُحذف أي إيصالات، ولن تتأثر الفترات أو الأشخاص الآخرون.`, { title: 'تأكيد التصفير', okText: 'تصفير' });
   if (!ok) return;
   const { error } = await sb.from('period_resets').insert({ recipient_key: key, period });
   if (error) return toast(`تعذر التصفير: ${error.message}`);
@@ -836,6 +1039,10 @@ function exportCsv() {
     { label: 'التصنيف', get: (r) => (r.recipient_category ? recipientLabel(r.recipient_category) : '') },
     { label: 'الحالة', get: (r) => (STATUS_LABELS[r.status] || {}).t || r.status },
     { label: 'محتسب', get: (r) => (isCountable(r) ? 'نعم' : 'لا') },
+    { label: 'المرسل من الفريق', get: (r) => (r.sender_category ? recipientLabel(r.sender_category) : '') },
+    { label: 'محتسب كمرسل', get: (r) => (isCountableSent(r) ? 'نعم' : 'لا') },
+    { label: 'الملاحظة', get: (r) => r.note || '' },
+    { label: 'الغرض', get: (r) => (r.purpose ? PURPOSE_LABELS[r.purpose] || r.purpose : '') },
     { label: 'بنك المرسل', get: (r) => r.sender_bank },
     { label: 'بنك المستلم', get: (r) => r.recipient_bank },
     { label: 'آخر 4 للمستلم', get: (r) => r.recipient_account_last4 },
@@ -894,6 +1101,7 @@ const SETTINGS_TABS = {
               <div class="field"><label>أسماء بديلة (افصل بفاصلة)</label><input data-f="aliases" value="${esc((r.aliases || []).join('، '))}"></div>
               <div class="field"><label>البنك</label><input data-f="bank" value="${esc(r.bank || '')}"></div>
               <div class="field"><label>ملاحظات</label><input data-f="notes" value="${esc(r.notes || '')}"></div>
+              ${'role' in r ? `<div class="field"><label>الدور</label><select data-f="role"><option value="member" ${r.role !== 'manager' ? 'selected' : ''}>عضو في الفريق</option><option value="manager" ${r.role === 'manager' ? 'selected' : ''}>المدير المالي (تفصيل المرسل إلى المختصين)</option></select></div>` : ''}
             </div>
             <label class="switch"><span>السماح بالتصنيف بالاسم المختصر وحده (غير مستحسن)</span><input type="checkbox" data-f="allow_alias_only" ${r.allow_alias_only ? 'checked' : ''}></label>
             <div style="margin-top:8px"><b style="font-size:13px">الحسابات</b>
@@ -928,6 +1136,7 @@ const SETTINGS_TABS = {
             allow_alias_only: g('allow_alias_only').checked,
             updated_at: new Date().toISOString(),
           };
+          if (g('role')) patch.role = g('role').value;
           const { error } = await sb.from('recipients').update(patch).eq('key', key);
           if (error) throw error;
           S.recipients = await q(sb.from('recipients').select('*').order('sort_order'), 'recipients');
@@ -1036,7 +1245,7 @@ const SETTINGS_TABS = {
 
   async alerts(body) {
     const perm = 'Notification' in window ? Notification.permission : 'unsupported';
-    body.innerHTML = `<label class="switch"><span>${icon('volume-2', 16)} صوت عند وصول إيصال لغير الأربعة أو بحاجة للمراجعة</span><input type="checkbox" id="a-sound" ${S.prefs.sound ? 'checked' : ''}></label>
+    body.innerHTML = `<label class="switch"><span>${icon('volume-2', 16)} صوت عند وصول إيصال لمستلم خارج الفريق أو بحاجة للمراجعة</span><input type="checkbox" id="a-sound" ${S.prefs.sound ? 'checked' : ''}></label>
       <label class="switch"><span>${icon('bell', 16)} إشعارات المتصفح (عندما تكون الصفحة في الخلفية)</span><input type="checkbox" id="a-notify" ${S.prefs.browserNotify ? 'checked' : ''} ${perm === 'unsupported' ? 'disabled' : ''}></label>
       <div class="muted" style="font-size:12px">حالة إذن الإشعارات: ${esc({ granted: 'مسموح', denied: 'مرفوض (غيّره من إعدادات المتصفح)', default: 'لم يُطلب بعد', unsupported: 'غير مدعوم' }[perm])}. التنبيه لا يتكرر لنفس الإيصال بعد إعادة التحميل.</div>
       <button class="btn btn-sm" id="a-test">${icon('volume-2', 14)} تجربة الصوت</button>`;
@@ -1153,8 +1362,36 @@ app.addEventListener('click', async (e) => {
   const id = b.dataset.id;
   if (act === 'select') {
     S.selected = b.dataset.key ? (S.selected === b.dataset.key ? null : b.dataset.key) : null;
+    S.dir = 'received';
+    S.bucket = null;
+    S.payee = null;
     S.limit = 30;
     render();
+  } else if (act === 'dir') {
+    S.dir = b.dataset.dir === 'sent' ? 'sent' : 'received';
+    S.bucket = null;
+    S.payee = null;
+    S.limit = 30;
+    render();
+  } else if (act === 'bucket') {
+    S.bucket = b.dataset.kind;
+    S.payee = null;
+    S.limit = 30;
+    render();
+  } else if (act === 'payee') {
+    S.payee = S.payee === b.dataset.key ? null : b.dataset.key;
+    S.limit = 30;
+    render();
+    const list = document.querySelector('.list');
+    if (S.payee && list) list.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } else if (act === 'crumb') {
+    const lvl = b.dataset.level;
+    if (lvl === 'person') S.dir = 'received';
+    if (lvl === 'person' || lvl === 'dir') S.bucket = null;
+    S.payee = null;
+    render();
+  } else if (act === 'payee-kind') {
+    setPayeeKind(b.dataset.key, b.dataset.kind);
   } else if (act === 'refresh') {
     b.querySelector('svg').classList.add('spin');
     try {

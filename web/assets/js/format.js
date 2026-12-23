@@ -13,7 +13,7 @@ export function maskAccount(v) {
   return `•••• ${s.slice(-4)}`;
 }
 
-export const CATEGORY_LABELS = { ghazwa: 'غزوى', farah: 'فرح', aisha: 'عائشة', nawaf: 'نواف', other: 'غير الأربعة', review: 'بحاجة للمراجعة' };
+export const CATEGORY_LABELS = { ghazwa: 'غزوى', farah: 'فرح', aisha: 'عائشة', nawaf: 'نواف', alaa: 'علاء', other: 'خارج الفريق', review: 'بحاجة للمراجعة' };
 
 export const STATUS_LABELS = {
   processing: { t: 'قيد المعالجة', c: 'navy' },

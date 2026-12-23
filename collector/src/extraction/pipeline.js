@@ -11,7 +11,7 @@ const { sniffFileType, detectLanguage, receiptLikelihood } = require('./detect')
 const { parseStructured } = require('../parsers/structured');
 const { parseTextual, detectStatus, detectStatusSkeleton } = require('../parsers/textual');
 const { detectProfile } = require('../parsers/profiles');
-const { classify } = require('../classification/classify');
+const { classify, classifySender } = require('../classification/classify');
 const { rasm, arabicTextQuality, cleanText, normalizeForMatch } = require('../utils/text');
 const { toMinorUnits, formatAmount } = require('../utils/money');
 const { ibanChecksumValid, last4Of } = require('../utils/accounts');
@@ -315,7 +315,7 @@ function crossValidateNames(pdfCands, ocrCands, cands) {
   }
 }
 
-function decideStatus({ isReceipt, receiptScore, cls, resolved, warnings, statusFromSkeleton = null }) {
+function decideStatus({ isReceipt, receiptScore, cls, resolved, warnings, statusFromSkeleton = null, senderCategory = null }) {
   const reasons = [...cls.review_reasons];
   const amount = resolved.amount;
   if (!isReceipt) return { status: 'invalid', reasons: ['not_a_receipt'] };
@@ -334,7 +334,15 @@ function decideStatus({ isReceipt, receiptScore, cls, resolved, warnings, status
   const blocking = reasons.filter((r) => !/^transaction_/.test(r));
   if (status === 'auto_classified' && blocking.length) status = 'needs_review';
   if (status === 'other_recipient' && blocking.some((r) => r.startsWith('amount'))) status = 'needs_review';
-  return { status, reasons: [...new Set(reasons)] };
+  // صادرة من شخص مسجل إلى جهة غير مسجلة لها اسم أو حساب: تُعرض تحت «المرسلة» للمرسل
+  const OUTGOING_OK = new Set(['recipient_name_unclear', 'unknown_recipient_account']);
+  let outgoing = false;
+  if (senderCategory && status === 'needs_review' && !cls.category && blocking.length && blocking.every((r) => OUTGOING_OK.has(r)) && (resolved.recipient_name || resolved.recipient_account_last4 || resolved.recipient_iban)) {
+    status = 'other_recipient';
+    outgoing = true;
+  }
+  const out = [...new Set(reasons)].filter((r) => !(outgoing && OUTGOING_OK.has(r)));
+  return { status, reasons: out, outgoing };
 }
 
 // الدالة الرئيسية
@@ -525,7 +533,11 @@ async function extractReceipt(input) {
 
   // ===== المرحلة 9: التصنيف =====
   const cls = classify(resolved, recipients, { nameQuality, settings: input.classificationSettings || {} });
-  const decision = decideStatus({ isReceipt, receiptScore, cls, resolved, warnings: ctx.warnings, statusFromSkeleton: ctx.document.status_from_skeleton || null });
+  // المرسل: هل خرجت الحوالة من أحد المسجلين؟ (أدلة قوية فقط)
+  const senderCls = classifySender(resolved, recipients);
+  const decision = decideStatus({ isReceipt, receiptScore, cls, resolved, warnings: ctx.warnings, statusFromSkeleton: ctx.document.status_from_skeleton || null, senderCategory: senderCls.category });
+  // حوالة صادرة من أحد المسجلين لجهة خارجية (مختص، مصروف...) ليست حالة شاذة: «لجهة خارجية» لا «مراجعة»
+  if (decision.outgoing) cls.category = 'other';
 
   const lang = detectLanguage(textForSignals);
   const val = (f) => (resolved[f] ? resolved[f].value : null);
@@ -542,6 +554,7 @@ async function extractReceipt(input) {
     recipient_name: recipientName,
     recipient_name_raw: val('recipient_name') || val('recipient_name_masked'),
     recipient_category: cls.category,
+    sender_category: senderCls.category,
     amount,
     amount_minor: amount ? toMinorUnits(amount) : null,
     currency: val('currency') || (amount ? 'SAR' : null),
@@ -589,6 +602,7 @@ async function extractReceipt(input) {
     field_confidence: fieldConfidence,
     field_sources: fieldSources,
     classification: cls,
+    sender_classification: senderCls,
     status: decision.status,
     review_reasons: decision.reasons,
     document: { ...ctx.document, ...lang, bank_profile: profile ? profile.id : null },

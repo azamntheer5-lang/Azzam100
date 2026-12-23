@@ -172,8 +172,136 @@ test('integration (Postgres)', { skip: !enabled && 'TEST_PG_URL غير مضبو�
       const others = await c.query(`select count(*)::int n from period_resets where not (recipient_key = 'aisha' and period = 'day')`);
       assert.equal(others.rows[0].n, 0);
     });
+
+    // ===== v5: المرسل والمستلم، المدير المالي، ملاحظات الردود =====
+    await t.test('v5: حوالة من نواف إلى علاء → مستلمة لعلاء ومرسلة من نواف', async () => {
+      const c = db.client;
+      await c.query(`update recipients set full_name = 'نواف سالم بن مسلم الحربي' where key = 'nawaf'`);
+      await c.query(`update recipients set full_name = 'Ali Hamad Saleh Noman', full_name_variants = array['علي حمد صالح نعمان'] where key = 'alaa'`);
+      const role = await c.query(`select role from recipients where key = 'alaa'`);
+      assert.equal(role.rows[0].role, 'manager');
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-N1', remoteJid: '1@g.us' }, messageTimestamp: Math.floor(Date.parse('2026-12-10T10:00:00Z') / 1000) },
+        { kind: 'text', text: 'حوالة دولية صادرة\nالمبلغ: 987.55 SAR\nمن: نواف سالم بن مسلم الحربي\nإلى: Ali Hamad Saleh Noman\nالرقم المرجعي: REFN1' }
+      );
+      await runAllJobs();
+      const rec = await repo.getReceiptByMessageId('MSG-N1');
+      assert.equal(rec.recipient_category, 'alaa');
+      assert.equal(rec.sender_category, 'nawaf');
+      assert.equal(rec.status, 'auto_classified');
+    });
+
+    await t.test('v5: «نواف» آخر بالاسم الأول فقط لا يُصنف مرسلًا', async () => {
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-N2', remoteJid: '1@g.us' } },
+        { kind: 'text', text: 'حوالة صادرة محلية\nمبلغ 150 SAR\nمن: نواف عبدالله آل منصور\nلـ فرح فهد عايد العصيمي\nلحساب *7862\nالرقم المرجعي: REFN2' }
+      );
+      await runAllJobs();
+      const rec = await repo.getReceiptByMessageId('MSG-N2');
+      assert.equal(rec.recipient_category, 'farah');
+      assert.equal(rec.sender_category, null);
+    });
+
+    await t.test('v5: حوالة من علاء لمختص غير مسجل → «لجهة خارجية» لا مراجعة، ومرسلة من علاء', async () => {
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-P1', remoteJid: '1@g.us' } },
+        { kind: 'text', text: 'حوالة صادرة محلية\nمبلغ 400 SAR\nمن: Ali Hamad Saleh Noman\nلـ سارة محمد القحطاني\nلحساب *5521\nالرقم المرجعي: REFS1' }
+      );
+      await runAllJobs();
+      const rec = await repo.getReceiptByMessageId('MSG-P1');
+      assert.equal(rec.sender_category, 'alaa');
+      assert.equal(rec.status, 'other_recipient');
+      assert.equal(rec.recipient_category, 'other');
+    });
+
+    await t.test('v5: رد في المجموعة على إيصال مفروز سابقًا → ملاحظة وغرض', async () => {
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-R1', remoteJid: '1@g.us' }, messageTimestamp: Math.floor(Date.now() / 1000) },
+        { kind: 'text', text: 'ايجار الشقه', reply: { quotedId: 'MSG-P1', quotedKind: 'text', quotedText: '' } }
+      );
+      const rec = await repo.getReceiptByMessageId('MSG-P1');
+      assert.equal(rec.note, 'ايجار الشقه');
+      assert.equal(rec.note_source, 'reply');
+      assert.equal(rec.purpose, 'rent');
+      assert.equal(rec.note_history.length, 1);
+      const jobs = await db.client.query(`select count(*)::int n from ingest_jobs where job_key = 'wa:MSG-R1'`);
+      assert.equal(jobs.rows[0].n, 0, 'الرد ليس إيصالًا جديدًا');
+    });
+
+    await t.test('v5: رد يصل قبل انتهاء تفريغ الإيصال → يُطبق بعد التفريغ', async () => {
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-P2', remoteJid: '1@g.us' } },
+        { kind: 'text', text: 'حوالة صادرة محلية\nمبلغ 60 SAR\nمن: Ali Hamad Saleh Noman\nلـ مؤسسة النور للتموينات\nلحساب *3344\nالرقم المرجعي: REFS2' }
+      );
+      // الرد قبل المعالجة (الإيصال ما زال في الطابور) — الرد على رسالة نص إيصال
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-R2', remoteJid: '1@g.us' }, messageTimestamp: Math.floor(Date.now() / 1000) },
+        { kind: 'text', text: 'مع صاحب البقاله', reply: { quotedId: 'MSG-P2', quotedKind: 'text', quotedText: 'حوالة صادرة محلية\nمبلغ 60 SAR\nلـ مؤسسة النور للتموينات\nلحساب *3344' } }
+      );
+      await runAllJobs();
+      const rec = await repo.getReceiptByMessageId('MSG-P2');
+      assert.equal(rec.note, 'مع صاحب البقاله');
+      assert.equal(rec.purpose, 'grocery');
+      const n = await db.client.query(`select applied_at is not null as applied, receipt_id from receipt_notes where message_id = 'MSG-R2'`);
+      assert.equal(n.rows[0].applied, true);
+      assert.equal(n.rows[0].receipt_id, rec.id);
+    });
+
+    await t.test('v5: الملاحظة اليدوية لا يكتب فوقها رد لاحق، والرد يبقى في السجل', async () => {
+      const rec = await repo.getReceiptByMessageId('MSG-P2');
+      await repo.updateReceipt(rec.id, { note: 'مقاضي البيت', note_source: 'manual', manual_fields: ['note'] });
+      await worker.onWhatsAppMessage(
+        { key: { id: 'MSG-R3', remoteJid: '1@g.us' }, messageTimestamp: Math.floor(Date.now() / 1000) },
+        { kind: 'text', text: 'الكهرباء', reply: { quotedId: 'MSG-P2', quotedKind: 'text', quotedText: '' } }
+      );
+      const after = await repo.getReceiptByMessageId('MSG-P2');
+      assert.equal(after.note, 'مقاضي البيت');
+      assert.ok(after.note_history.some((h) => h.text === 'الكهرباء'));
+    });
+
+    await t.test('v5: ردود الدردشة («تمام»، أو رد على رسالة عادية) لا تُحفظ', async () => {
+      await worker.onWhatsAppMessage({ key: { id: 'MSG-R4', remoteJid: '1@g.us' } }, { kind: 'text', text: 'تمام', reply: { quotedId: 'MSG-P1', quotedKind: 'text', quotedText: '' } });
+      await worker.onWhatsAppMessage({ key: { id: 'MSG-R5', remoteJid: '1@g.us' } }, { kind: 'text', text: 'ايجار الشقه', reply: { quotedId: 'MSG-CHAT-X', quotedKind: 'text', quotedText: 'متى الاجتماع؟' } });
+      const n = await db.client.query(`select count(*)::int n from receipt_notes where message_id in ('MSG-R4','MSG-R5')`);
+      assert.equal(n.rows[0].n, 0);
+      const s1 = await repo.getReceiptByMessageId('MSG-P1');
+      assert.equal(s1.note, 'ايجار الشقه');
+    });
+
+    await t.test('v5: الجهات (payees) تُحفظ بتصنيف يدوي', async () => {
+      await db.client.query(`insert into payees (key, display_name, kind) values ('name:ساره محمد القحطاني', 'سارة محمد القحطاني', 'specialist')`);
+      const r = await db.client.query(`select kind from payees where key = 'name:ساره محمد القحطاني'`);
+      assert.equal(r.rows[0].kind, 'specialist');
+      await assert.rejects(db.client.query(`insert into payees (key, kind) values ('x', 'bogus')`));
+    });
   } finally {
     await sb.end();
     await db.drop();
+  }
+});
+
+// قبل تطبيق 002 على القاعدة الحية: الخادم الجديد يستمر بالاستلام والتفريغ دون أعمدة v5
+test('v5 قبل الترحيل: الاستلام لا يتوقف', { skip: !enabled && 'TEST_PG_URL غير مضبوط' }, async () => {
+  const old = await createTestDb({ v5: false });
+  const sb2 = createPgSupabase({ connectionString: old.url, users: {} });
+  setDb(sb2);
+  try {
+    await worker.onWhatsAppMessage(
+      { key: { id: 'MSG-OLD1', remoteJid: '1@g.us' } },
+      { kind: 'text', text: 'حوالة صادرة محلية\nمبلغ 75 SAR\nلـ عائشه عبدالله حمد الغامدي\nالرقم المرجعي: REFOLD1' }
+    );
+    await worker.onWhatsAppMessage({ key: { id: 'MSG-OLD2', remoteJid: '1@g.us' } }, { kind: 'text', text: 'ايجار الشقه', reply: { quotedId: 'MSG-OLD1', quotedKind: 'text', quotedText: 'حوالة' } });
+    for (let i = 0; i < 5; i++) {
+      const job = await repo.claimJob('old-worker');
+      if (!job) break;
+      await worker.processJob(job);
+    }
+    const r = await old.client.query(`select status, amount from receipts where message_id = 'MSG-OLD1'`);
+    assert.equal(r.rows.length, 1);
+    assert.notEqual(r.rows[0].status, 'processing');
+    assert.notEqual(r.rows[0].status, 'failed');
+  } finally {
+    await sb2.end();
+    await old.drop();
   }
 });

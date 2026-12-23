@@ -244,4 +244,43 @@ function classify(fields, recipients, { nameQuality = 1, settings = {} } = {}) {
   return result;
 }
 
-module.exports = { classify, prepareRegistry, nameEvidence, maskedCompatible, canonicalTokens, levenshtein };
+// تصنيف المرسل: من أي شخص مسجل خرجت الحوالة؟
+// أدلة قوية فقط: آيبان/حساب المرسل الكامل، أو الاسم الكامل، أو آخر 4 أرقام مع اسم يطابق نفس الشخص.
+// لا يُصنَّف بالاسم الأول وحده (قد يكون «نواف» آخر) ولا بآخر 4 أرقام وحدها. عند تعارض شخصين لا تصنيف.
+function classifySender(fields, recipients) {
+  const reg = prepareRegistry(recipients);
+  const v = (f) => (fields[f] && fields[f].value !== undefined ? fields[f].value : fields[f]) || null;
+  const s = {
+    name: v('sender_name'),
+    iban: v('sender_iban') ? normalizeIban(v('sender_iban')) : null,
+    account: v('sender_account') ? digitsOnly(v('sender_account')) : null,
+    last4: v('sender_account_last4') ? String(v('sender_account_last4')) : null,
+  };
+  if (!s.last4 && s.iban) s.last4 = s.iban.slice(-4);
+  if (!s.last4 && s.account && s.account.length >= 4) s.last4 = s.account.slice(-4);
+  const found = [];
+  for (const R of reg) {
+    if (s.iban && R.ibans.includes(s.iban)) {
+      found.push({ key: R.key, reason: 'exact_sender_iban', confidence: 0.99 });
+      continue;
+    }
+    if (s.account && s.account.length >= 8 && R.nums.includes(s.account)) {
+      found.push({ key: R.key, reason: 'exact_sender_account', confidence: 0.97 });
+      continue;
+    }
+    const ne = s.name ? nameEvidence(s.name, R) : null;
+    if (ne && ne.full) {
+      found.push({ key: R.key, reason: 'sender_full_name', confidence: 0.9 });
+      continue;
+    }
+    if (ne && s.last4 && R.last4s.has(s.last4) && ne.first && ne.overlap >= 0.5) {
+      found.push({ key: R.key, reason: 'sender_masked_account_with_name', confidence: 0.9 });
+    }
+  }
+  const keys = [...new Set(found.map((f) => f.key))];
+  if (keys.length !== 1) return { category: null, reason: keys.length > 1 ? 'sender_ambiguous' : null, confidence: 0, candidates: keys };
+  const best = found.sort((a, b) => b.confidence - a.confidence)[0];
+  return { category: best.key, reason: best.reason, confidence: best.confidence, candidates: keys };
+}
+
+module.exports = { classify, classifySender, prepareRegistry, nameEvidence, maskedCompatible, canonicalTokens, levenshtein };

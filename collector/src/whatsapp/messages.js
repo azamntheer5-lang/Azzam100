@@ -36,8 +36,20 @@ function describeMessage(raw) {
     return { kind: 'image', mime, ext, caption: i.caption || '', size: Number(i.fileLength || 0), node: m };
   }
   const text = m.conversation || m.extendedTextMessage?.text || '';
-  if (text) return { kind: 'text', text, node: m };
+  if (text) return { kind: 'text', text, node: m, reply: replyInfo(m) };
   return null;
+}
+
+// رسالة رد: معرف الرسالة المقتبسة ونوعها (نهتم فقط بالردود على إيصالات: صورة أو PDF أو نص إيصال)
+function replyInfo(m) {
+  const ctx = m && m.extendedTextMessage && m.extendedTextMessage.contextInfo;
+  if (!ctx || !ctx.stanzaId) return null;
+  const q = unwrapMessage(ctx.quotedMessage) || {};
+  let quotedKind = null;
+  if (q.imageMessage) quotedKind = 'image';
+  else if (q.documentMessage) quotedKind = /pdf/i.test(String(q.documentMessage.mimetype || q.documentMessage.fileName || '')) ? 'pdf' : String(q.documentMessage.mimetype || '').startsWith('image/') ? 'image' : 'document';
+  else if (q.conversation || (q.extendedTextMessage && q.extendedTextMessage.text)) quotedKind = 'text';
+  return { quotedId: String(ctx.stanzaId), quotedKind, quotedText: q.conversation || (q.extendedTextMessage && q.extendedTextMessage.text) || '' };
 }
 
 const RECEIPT_WORDS = ['حواله', 'تحويل', 'مستفيد', 'المستفيد', 'ايداع', 'مبلغ', 'رقم العمليه', 'المرجع', 'transfer', 'beneficiary', 'amount', 'iban', 'sar', 'ريال', 'ر.س'];
@@ -66,4 +78,4 @@ function messageTimestamp(raw) {
   return n ? new Date(n * 1000).toISOString() : null;
 }
 
-module.exports = { unwrapMessage, describeMessage, isReceiptLikeText, hashParticipant, messageTimestamp };
+module.exports = { unwrapMessage, describeMessage, replyInfo, isReceiptLikeText, hashParticipant, messageTimestamp };

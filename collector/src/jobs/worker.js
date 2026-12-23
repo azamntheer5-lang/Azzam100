@@ -12,6 +12,7 @@ const { assessDuplicate } = require('../dedupe/dedupe');
 const { createVisionHook } = require('../vision/openrouter');
 const { extractionToPatch, diffPatch, applicablePatch } = require('./mapping');
 const { hashParticipant, messageTimestamp, isReceiptLikeText } = require('../whatsapp/messages');
+const { recordReply, applyPendingNotes, captionNote, notePatch } = require('../notes/notes');
 const { createLogger } = require('../utils/logger');
 
 const log = createLogger('jobs');
@@ -30,6 +31,24 @@ function safeId(id) {
 async function onWhatsAppMessage(raw, desc) {
   const messageId = raw.key.id;
   if (!messageId) return;
+  // رد نصي على إيصال («ايجار الشقه»...) = ملاحظة على ذلك الإيصال، لا إيصال جديد
+  if (desc.kind === 'text' && desc.reply && desc.reply.quotedId && !isReceiptLikeText(desc.text)) {
+    try {
+      const r = await recordReply({
+        messageId,
+        quotedId: desc.reply.quotedId,
+        quotedKind: desc.reply.quotedKind,
+        quotedText: desc.reply.quotedText,
+        text: desc.text,
+        waTs: messageTimestamp(raw),
+        participantHash: hashParticipant(raw.key.participant || raw.participant),
+      });
+      if (r.stored) log.info(`رد على إيصال${r.applied ? ' (طُبق)' : ' (بانتظار التفريغ)'}`);
+    } catch (err) {
+      log.warn('ملاحظة الرد', err.message);
+    }
+    return;
+  }
   if (desc.kind === 'text' && !isReceiptLikeText(desc.text)) return; // دردشة عادية — لا تُحفظ
   const receivedAt = new Date().toISOString();
   const waTs = messageTimestamp(raw);
@@ -195,7 +214,16 @@ async function processIngest(job) {
   }
   if (result.file && result.file.dhash) patch.file_dhash = result.file.dhash;
   if (result.ok && patch.status !== 'invalid') await applyDedupe(receipt, patch);
-  await saveWithDedupe(receipt, patch);
+  // تعليق الصورة وقت الإرسال («ايجار الشقه») = ملاحظة على الإيصال
+  const cap = p.kind !== 'text' ? captionNote(p.caption) : null;
+  if (cap && !receipt.note) Object.assign(patch, notePatch(receipt, { ...cap, at: p.wa_timestamp || p.received_at }));
+  const saved = await saveWithDedupe(receipt, patch);
+  // ردود وصلت قبل انتهاء التفريغ
+  try {
+    await applyPendingNotes(saved || { ...receipt, ...patch });
+  } catch (err) {
+    log.warn('ملاحظات معلقة', err.message);
+  }
   return receipt.id;
 }
 
