@@ -62,6 +62,7 @@ function parseTextual(rawText, { referenceDate = null, srcTag = 'text', baseConf
   // نص رسالة تحويل بنكية (SMS أو لقطة شاشة لها): يسمح بقراءة سطر «XXXX;الاسم» حتى لو ضاعت «لـ» في OCR
   // آخر طرف ذُكر (مستلم/مرسل): سطر «الحساب: *5502» أو «Account: ****6603» يتبع الطرف الذي قبله
   let lastParty = null;
+  let sectionParty = null; // قسم «من/إلى» ثنائي اللغة
   const isTransferSms = /(?:حوال[هة]|تحويل)\s*(?:داخلي[هة]|محلي[هة]|سريع[هة]|فوري[هة]|دولي[هة])?\s*(?:صادر[هة]|وارد[هة])/.test(text);
 
   for (let i = 0; i < lines.length; i++) {
@@ -91,6 +92,49 @@ function parseTextual(rawText, { referenceDate = null, srcTag = 'text', baseConf
         if (nm && isLikelyPersonName(nm)) {
           cands.add('recipient_name', nm, baseConf * 0.9, srcTag, line);
           lastParty = 'recipient';
+          continue;
+        }
+      }
+    }
+    // عنوان قسم ثنائي اللغة وحده: «من   From» / «إلى   To» (D360، الأهلي) — يحدد طرف الأسطر التالية
+    if (/^(?:من|الى|الي|إلى)(?:\s+(?:from|to))?$|^(?:from|to)$/i.test(norm.replace(/\s+/g, ' ').trim())) {
+      sectionParty = /^(?:الى|الي|إلى|to)/i.test(norm.trim()) ? 'recipient' : 'sender';
+      lastParty = sectionParty;
+      continue;
+    }
+    // داخل القسم: «الاسم   عائشه ...   Name» / «رقم الآيبان   SA..   IBAN Number» / «حساب   SA..   Account»
+    if (sectionParty) {
+      const sm = line.match(/^(?:الاسم|اسم|name|رقم الآيبان|رقم الايبان|الآيبان|الايبان|iban(?:\s*number)?|رقم الحساب|الحساب|حساب|account(?:\s*number)?|البنك|bank)\s+(.+)$/i);
+      if (sm) {
+        const side = sectionParty;
+        const head = normalizeForMatch(line).split(/\s+/)[0];
+        const val = sm[1].replace(/\s+(?:name|iban\s*number|iban|account(?:\s*number)?|bank)\s*$/i, '').trim();
+        if (/^(?:الاسم|اسم|name)$/i.test(head)) {
+          const nm = cleanPersonName(val);
+          if (nm && isLikelyPersonName(nm)) cands.add(`${side}_name`, nm, baseConf, srcTag, line);
+          else if (/\*/.test(val)) cands.add(`${side}_name_masked`, val, baseConf * 0.9, srcTag, line);
+          continue;
+        }
+        if (/^(?:البنك|bank)$/i.test(head)) {
+          const b = bankNameFromText(val);
+          if (b) cands.add(`${side}_bank`, b, baseConf * 0.9, srcTag, line);
+          continue;
+        }
+        const ib = findIbans(val);
+        const full = ib.filter((x) => !x.masked);
+        if (full.length) {
+          cands.add(`${side}_iban`, full[0].value, full[0].valid ? 0.97 : 0.5, srcTag, line);
+          cands.add(`${side}_account_last4`, full[0].last4, 0.95, srcTag, line);
+          continue;
+        }
+        if (ib.length && ib[0].last4) {
+          cands.add(`${side}_account_last4`, ib[0].last4, baseConf, srcTag, line);
+          continue;
+        }
+        const accts = findAccountNumbers(val);
+        if (accts.length) {
+          cands.add(`${side}_account`, accts[0].value, baseConf, srcTag, line);
+          cands.add(`${side}_account_last4`, accts[0].last4, baseConf, srcTag, line);
           continue;
         }
       }

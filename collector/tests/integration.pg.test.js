@@ -318,6 +318,37 @@ test('integration (Postgres)', { skip: !enabled && 'TEST_PG_URL غير مضبو�
       assert.equal((await repo.getReceiptByMessageId('MSG-K1')).recipient_category, 'aisha');
     });
 
+    await t.test('لقطة فيها حوالتان (واردة 49 لحسابها + صادرة 50 لآيبانها) → إيصالان معتمدان لنفس الشخص', async () => {
+      await db.client.query(`insert into recipient_accounts (recipient_key, kind, value, last4, source) values ('ghazwa','iban','SA0000000000000000009991','9991','manual'), ('ghazwa','masked','****4321','4321','manual') on conflict do nothing`);
+      require('../src/notes/notes')._resetRegistryCache();
+      const text = 'حوالة داخلية واردة\nمبلغ:49 SAR\nإلى:4321\n22:14 16/12/26\nحوالة داخلية صادرة بـ50 SR\nمن4321\nلـ9991;غزوه سعد\n26/12/16 22:23';
+      await worker.onWhatsAppMessage({ key: { id: 'MSG-T2', remoteJid: '1@g.us' } }, { kind: 'text', text });
+      await runAllJobs();
+      const main = await repo.getReceiptByMessageId('MSG-T2');
+      assert.equal(main.recipient_category, 'ghazwa');
+      assert.equal(Number(main.amount), 50);
+      assert.equal(main.status, 'auto_classified');
+      const extra = await repo.getReceiptByMessageId('MSG-T2#t1');
+      assert.ok(extra, 'أُنشئ إيصال للحوالة الثانية');
+      assert.equal(Number(extra.amount), 49);
+      assert.equal(extra.recipient_category, 'ghazwa');
+      assert.equal(extra.status, 'auto_classified');
+      assert.equal(extra.classification_reason, 'masked_account_with_context');
+      // إعادة المعالجة لا تكرر الإيصال الإضافي
+      await worker.processReprocess({ payload: { receipt_id: main.id, mode: 'apply' } });
+      const n = await db.client.query(`select count(*)::int n from receipts where message_id like 'MSG-T2%' and deleted_at is null`);
+      assert.equal(n.rows[0].n, 2);
+    });
+
+    await t.test('لقطة فيها حوالتان وحساب الواردة غير مسجل → الثانية للمراجعة مع اقتراح الشخص (آخر 4 وحدها لا تكفي)', async () => {
+      const text = 'حوالة داخلية واردة\nمبلغ:30 SAR\nإلى:7777\n22:10 17/12/26\nحوالة داخلية صادرة بـ35 SR\nمن7777\nلـ9991;غزوه سعد\n26/12/17 22:20';
+      await worker.onWhatsAppMessage({ key: { id: 'MSG-T3', remoteJid: '1@g.us' } }, { kind: 'text', text });
+      await runAllJobs();
+      const extra = await repo.getReceiptByMessageId('MSG-T3#t1');
+      assert.equal(extra.status, 'needs_review');
+      assert.deepEqual(extra.suggested_categories, ['ghazwa']);
+    });
+
     await t.test('v5: الجهات (payees) تُحفظ بتصنيف يدوي', async () => {
       await db.client.query(`insert into payees (key, display_name, kind) values ('name:ساره محمد القحطاني', 'سارة محمد القحطاني', 'specialist')`);
       const r = await db.client.query(`select kind from payees where key = 'name:ساره محمد القحطاني'`);

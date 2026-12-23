@@ -69,8 +69,73 @@ function prepareRegistry(recipients) {
     });
 }
 
+// ===== اسم مكتوب بالإنجليزية مقابل الاسم المسجل بالعربية («FARAH FAHAD ALOSAIMI» = «فرح فهد العصيمي») =====
+// نقارن «الهيكل الساكن» للكلمة في الحالتين: حروف العلة والعين والهمزة تُحذف، والحروف المتقاربة نطقًا توحد.
+const AR_SKEL = { ب: 'B', ت: 'T', ط: 'T', ث: 'S', س: 'S', ص: 'S', ج: 'J', ح: 'H', ه: 'H', خ: 'K', د: 'D', ض: 'D', ذ: 'D', ظ: 'D', ر: 'R', ز: 'Z', ش: 'X', غ: 'G', ف: 'F', ق: 'K', ك: 'K', ل: 'L', م: 'M', ن: 'N' };
+function arabicSkeleton(tok) {
+  let t = normalizeForMatch(tok).replace(/^ال(?=..)/, '');
+  if (/^عبد(?=..)/.test(t)) t = 'عبد' + t.slice(3).replace(/^ال/, '');
+  // التاء المربوطة/الهاء في آخر الكلمة غالبًا لا تُكتب بالإنجليزية (عائشه = Aisha)
+  t = t.replace(/ه$/, '');
+  return [...t].map((c) => AR_SKEL[c] || '').join('');
+}
+function latinSkeleton(tok) {
+  let t = String(tok || '').toLowerCase().replace(/[^a-z]/g, '');
+  t = t.replace(/^(?:al|el)(?=[a-z]{3})/, '');
+  t = t.replace(/^abdul?(?=[a-z]{3})/, 'abd').replace(/^abd(?:al|el|ul)(?=[a-z]{3})/, 'abd');
+  t = t.replace(/sh/g, 'X').replace(/kh/g, 'K').replace(/gh/g, 'G').replace(/th/g, 'T').replace(/dh/g, 'D').replace(/ph/g, 'F');
+  t = t.replace(/[qkc]/g, 'K').replace(/[aeiouyw']/g, '');
+  t = t.replace(/(.)\1+/g, '$1'); // تشديد مكتوب بحرفين: Mohammed
+  return t.toUpperCase().replace(/X/g, 'X');
+}
+function isLatinName(name) {
+  const s = String(name || '');
+  const lat = (s.match(/[A-Za-z]/g) || []).length;
+  const ar = (s.match(/[\u0621-\u064A]/g) || []).length;
+  return lat >= 4 && lat > ar * 2;
+}
+const LATIN_SKIP = new Set(['BN', 'N', 'BNT', 'MR', 'MRS', 'MS']);
+function latinEvidence(name, R) {
+  const toks = String(name).split(/\s+/).map(latinSkeleton).filter((t) => t && !LATIN_SKIP.has(t));
+  if (!toks.length) return null;
+  const sk = (arr) => arr.map(arabicSkeleton).filter(Boolean);
+  // الهاء الأخيرة تُكتب أحيانًا وأحيانًا لا (Aishah/Aisha، فرح/Farah)
+  const eq = (a, b) => Boolean(a && b) && (a === b || a.replace(/H$/, '') === b.replace(/H$/, '')) && a.replace(/H$/, '').length >= 1;
+  // الاسم الأول (اسم البطاقة أو أول كلمة من الاسم الكامل)
+  const first = [...R.aliasTokens].some((a) => eq(toks[0], arabicSkeleton(a)));
+  let bestOverlap = 0;
+  let full = false;
+  for (const ft0 of R.fullTokens) {
+    // اسم مسجل بالإنجليزية أصلًا: يقارن بنفس الطريقة
+    const ft = /[a-z]/i.test(ft0.join('')) ? ft0.map(latinSkeleton) : sk(ft0);
+    const used = new Set();
+    let matched = 0;
+    let strong = 0; // كلمات هيكلها حرفان فأكثر (الهيكل من حرف واحد قرينة ضعيفة)
+    for (const t of toks) {
+      const idx = ft.findIndex((f, i) => !used.has(i) && eq(t, f));
+      if (idx >= 0) {
+        used.add(idx);
+        matched += 1;
+        if (t.replace(/H$/, '').length >= 2) strong += 1;
+      }
+    }
+    const overlap = matched / toks.length;
+    if (overlap > bestOverlap) bestOverlap = overlap;
+    // كامل: 3 كلمات على الأقل متطابقة (اثنتان منها قويتان)، الأولى مع الأولى، والمختلف كلمة واحدة على الأكثر
+    if (matched >= Math.min(3, ft.length) && strong >= 2 && toks.length - matched <= 1 && eq(toks[0], ft[0])) full = true;
+  }
+  return { first, overlap: bestOverlap, full };
+}
+
 // قياس تطابق الاسم المستخرج مع أسماء المستلم المسجلة
 function nameEvidence(name, R) {
+  if (isLatinName(name) && !R.fullTokens.some((ft) => /[a-z]/i.test(ft.join(''))) ) {
+    const le = latinEvidence(name, R);
+    if (le) {
+      const score = le.full ? 0.95 : le.first ? 0.5 + 0.45 * le.overlap : 0.55 * le.overlap;
+      return { score, first: le.first, full: le.full, overlap: le.overlap, tokens: canonicalTokens(name), latin: true };
+    }
+  }
   const tokens = canonicalTokens(name);
   if (!tokens.length) return { score: 0, first: false, full: false, overlap: 0, tokens };
   const first = [...R.aliasTokens].some((a) => tokenEq(tokens[0], a));
@@ -109,7 +174,7 @@ function maskedCompatible(masked, R) {
   });
 }
 
-function classify(fields, recipients, { nameQuality = 1, settings = {} } = {}) {
+function classify(fields, recipients, { nameQuality = 1, settings = {}, contextCategory = null } = {}) {
   const reg = prepareRegistry(recipients);
   const v = (f) => (fields[f] && fields[f].value !== undefined ? fields[f].value : fields[f]) || null;
   const recip = {
@@ -153,6 +218,8 @@ function classify(fields, recipients, { nameQuality = 1, settings = {} } = {}) {
     if (ev.iban) [level, reason] = [1, 'exact_recipient_iban'];
     else if (ev.account) [level, reason] = [2, 'exact_recipient_account'];
     else if (ev.last4 && nameSupport) [level, reason] = [3, 'masked_account_with_name'];
+    // آخر 4 مسجلة لنفس الشخص + حوالة أخرى في نفس اللقطة مؤكدة له بأدلة قوية (آيبان/اسم كامل)
+    else if (ev.last4 && contextCategory && contextCategory === R.key) [level, reason] = [3, 'masked_account_with_context'];
     else if (ne.full) [level, reason] = [4, 'full_name_match'];
     else if (ne.first && ne.tokens.length >= 2 && ne.overlap >= 0.5) [level, reason] = [5, 'alias_with_context'];
     else if (ne.first && (R.allow_alias_only || settings.allowAliasOnly) && ne.tokens.length >= 1) [level, reason] = [5, 'alias_only_allowed'];
@@ -290,4 +357,4 @@ function classifySender(fields, recipients) {
 }
 
 module.exports = {
-  isLabelLike, classify, classifySender, prepareRegistry, nameEvidence, maskedCompatible, canonicalTokens, levenshtein };
+  isLabelLike, latinSkeleton, arabicSkeleton, classify, classifySender, prepareRegistry, nameEvidence, maskedCompatible, canonicalTokens, levenshtein };

@@ -222,6 +222,14 @@ async function processIngest(job) {
     Object.assign(patch, fullNotePatch({ ...receipt, ...patch }, { ...cap, wa_timestamp: p.wa_timestamp || p.received_at }, reg).patch);
   }
   const saved = await saveWithDedupe(receipt, patch);
+  // لقطة فيها أكثر من حوالة: إيصال مستقل لكل حوالة إضافية (نفس الصورة، رقم رسالة فرعي)
+  if (result.ok && patch.status !== 'invalid' && Array.isArray(result.extra_transfers) && result.extra_transfers.length) {
+    try {
+      await saveExtraTransfers(receipt, result, p);
+    } catch (err) {
+      log.warn('حوالات إضافية في نفس الصورة', err.message);
+    }
+  }
   // ردود وصلت قبل انتهاء التفريغ
   try {
     await applyPendingNotes(saved || { ...receipt, ...patch });
@@ -229,6 +237,43 @@ async function processIngest(job) {
     log.warn('ملاحظات معلقة', err.message);
   }
   return receipt.id;
+}
+
+async function saveExtraTransfers(receipt, result, p) {
+  for (const e of result.extra_transfers.slice(0, 5)) {
+    const mid = `${receipt.message_id}#t${e.block_index + 1}`;
+    const row =
+      (await repo.getReceiptByMessageId(mid)) ||
+      (await repo.insertReceipt({
+        message_id: mid,
+        receipt_type: receipt.receipt_type,
+        status: 'processing',
+        raw_text: e.text,
+        file_path: receipt.file_path || p.file_path || '',
+        file_url: '',
+        mime_type: receipt.mime_type || p.mime,
+        received_at: receipt.received_at || p.received_at,
+        wa_timestamp: receipt.wa_timestamp || p.wa_timestamp,
+        wa_chat_jid: receipt.wa_chat_jid || p.chat,
+        wa_participant_hash: receipt.wa_participant_hash || p.participant_hash,
+      }));
+    if (!row || (row.status !== 'processing' && row.extraction_version)) continue;
+    const sub = { ...result, record: e.record, fields: e.fields, classification: e.classification, sender_classification: e.sender_classification, status: e.record.status, review_reasons: e.record.review_reasons, extra_transfers: [] };
+    const patch2 = extractionToPatch(sub);
+    // البصمة للصورة كاملة تخص الإيصال الرئيسي؛ التكرار هنا بالمبلغ والوقت والحساب
+    patch2.file_sha256 = null;
+    patch2.file_dhash = null;
+    patch2.raw_text = e.text;
+    patch2.raw_extraction = { ...(patch2.raw_extraction || {}), split_of: receipt.id, block_index: e.block_index, direction: e.direction };
+    await applyDedupe(row, patch2);
+    if (patch2.duplicate_of === receipt.id) {
+      // ليست نسخة من الرئيسية (حوالة أخرى في نفس الصورة)
+      patch2.duplicate_of = null;
+      patch2.duplicate_reason = null;
+      patch2.status = e.record.status;
+    }
+    await saveWithDedupe(row, patch2);
+  }
 }
 
 // إعادة التفريغ: تُنتج «مقترحًا» ولا تكتب فوق التعديلات اليدوية المعتمدة
@@ -255,6 +300,7 @@ async function processReprocess(job) {
     const { patch: p2 } = applicablePatch(receipt, patch);
     if (p2.status !== 'invalid' && p2.status !== 'failed') await applyDedupe(receipt, p2);
     await saveWithDedupe(receipt, { ...p2, legacy: false, proposed_extraction: null, proposed_at: null });
+    if (Array.isArray(result.extra_transfers) && result.extra_transfers.length) await saveExtraTransfers(receipt, result, {});
     await repo.audit(actor || 'system', 'reprocess_apply', 'receipts', id, { changes });
   } else {
     await repo.updateReceipt(id, { proposed_extraction: proposal, proposed_at: proposal.at });

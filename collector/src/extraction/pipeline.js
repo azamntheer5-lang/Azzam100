@@ -315,6 +315,42 @@ function crossValidateNames(pdfCands, ocrCands, cands) {
   }
 }
 
+const TRANSFER_HEADER = /حوال[هة]\s*(?:داخلي[هة]|محلي[هة]|سريع[هة]|فوري[هة]|دولي[هة])?\s*(صادر[هة]|وارد[هة])/g;
+function splitTransferBlocks(text) {
+  const t = String(text || '');
+  const heads = [...t.matchAll(TRANSFER_HEADER)];
+  if (heads.length < 2) return [];
+  return heads.map((h, i) => ({ index: i, out: /^صادر/.test(h[1]), text: t.slice(h.index, i + 1 < heads.length ? heads[i + 1].index : t.length) }));
+}
+const BLOCK_FIELDS = ['amount', 'currency', 'recipient_name', 'recipient_name_masked', 'recipient_account_last4', 'recipient_iban', 'recipient_account', 'sender_account_last4', 'sender_name', 'transaction_date', 'transaction_time', 'transaction_status'];
+const BLOCK_PARTY_FIELDS = ['recipient_name', 'recipient_name_masked', 'recipient_account_last4', 'recipient_iban', 'recipient_account', 'sender_account_last4', 'sender_name'];
+function applyBlock(resolved, br, source) {
+  for (const f of BLOCK_FIELDS) {
+    if (br[f]) resolved[f] = { ...br[f], conflict: false, alternatives: [], source };
+    else if (BLOCK_PARTY_FIELDS.includes(f)) delete resolved[f];
+  }
+}
+
+function riyalGlyphArtifact(amount) {
+  if (!amount || !amount.conflict || !Array.isArray(amount.alternatives)) return;
+  const win = String(amount.value);
+  const ev = String(amount.evidence || '');
+  const glyph = ev.match(/(?:^|\s)([1237])\s+(\d[\d,]*(?:\.\d+)?)/);
+  if (!glyph || Number(glyph[2].replace(/,/g, '')) !== Number(win)) return;
+  const rest = amount.alternatives.filter((a) => {
+    const v = String(a.value);
+    return !(v.length > win.length && v.startsWith(glyph[1]) && Number(v.slice(1)) === Number(win));
+  });
+  if (rest.length === amount.alternatives.length) return;
+  amount.alternatives = rest;
+  if (!rest.some((a) => a.confidence >= amount.confidence * 0.8)) {
+    amount.conflict = false;
+    amount.glyph_artifact = true;
+    // نفس المبلغ من قراءتين لسطر المبلغ + دليل الرمز = قراءة مؤكدة
+    if (/^ocr:amount_line/.test(String(amount.source)) && String(amount.source).includes('+')) amount.source = `${amount.source}+riyal_glyph`;
+  }
+}
+
 function decideStatus({ isReceipt, receiptScore, cls, resolved, warnings, statusFromSkeleton = null, senderCategory = null }) {
   const reasons = [...cls.review_reasons];
   const amount = resolved.amount;
@@ -322,7 +358,7 @@ function decideStatus({ isReceipt, receiptScore, cls, resolved, warnings, status
   if (!amount) reasons.push('amount_missing');
   else if (amount.confidence < 0.6) reasons.push('amount_low_confidence');
   // مبلغ لم يأتِ إلا من إعادة قراءة سطر المبلغ (لم تؤكده أي قراءة كاملة للصورة): لا يُحتسب تلقائيًا
-  else if (amount.source && String(amount.source).split('+').every((x) => /^ocr:amount_line/.test(x))) reasons.push('amount_reread_only');
+  else if (amount.source && String(amount.source).split('+').every((x) => /^ocr:amount_line/.test(x)) && !amount.glyph_artifact) reasons.push('amount_reread_only');
   else if (amount.conflict) reasons.push('amount_conflict');
   if (resolved.recipient_iban && resolved.recipient_iban.value && !ibanChecksumValid(resolved.recipient_iban.value)) reasons.push('recipient_iban_invalid');
   if (receiptScore < 0.55) reasons.push('receipt_uncertain');
@@ -518,7 +554,28 @@ async function extractReceipt(input) {
   if (resolved.recipient_name) {
     nameQuality = arabicTextQuality(resolved.recipient_name.value) * Math.min(1, resolved.recipient_name.confidence + 0.15);
   }
+  // لقطة فيها أكثر من رسالة بنكية: كل رسالة حوالة مستقلة. الرئيسية = الصادرة الوحيدة (أو الأولى)،
+  // والبقية تُعاد في extra_transfers ليُنشأ لكل منها إيصال مستقل.
+  const blocks = splitTransferBlocks(textForSignals);
+  let extraBlocks = [];
+  if (blocks.length >= 2) {
+    const parsed = blocks
+      .map((b) => ({ ...b, r: parseTextual(b.text, { referenceDate: ctx.referenceDate, srcTag: 'sms_block', baseConf: 0.95 }).cands.resolve() }))
+      .filter((b) => b.r.amount);
+    if (parsed.length >= 2) {
+      const outs = parsed.filter((b) => b.out);
+      const main = outs.length === 1 ? outs[0] : parsed[0];
+      applyBlock(resolved, main.r, `sms_block:${main.index + 1}/${blocks.length}`);
+      ctx.document.transfer_block = { index: main.index, count: blocks.length };
+      extraBlocks = parsed.filter((b) => b !== main);
+    } else if (parsed.length === 1) {
+      applyBlock(resolved, parsed[0].r, `sms_block:${parsed[0].index + 1}/${blocks.length}`);
+      ctx.document.transfer_block = { index: parsed[0].index, count: blocks.length };
+    }
+  }
   if (!resolved.currency && resolved.amount) resolved.currency = { value: 'SAR', confidence: 0.5, source: 'default_sa' };
+  // رمز الريال الجديد (⃁) يُقرأ رقمًا قبل المبلغ: إن رأت إحدى القراءات «3 10.00» منفصلين فالبديل «310.00» أثر للرمز لا مبلغ آخر
+  riyalGlyphArtifact(resolved.amount);
   // المبلغ لا يساوي الرسوم أو الرصيد
   if (resolved.amount && resolved.fees && resolved.amount.value === resolved.fees.value && resolved.amount.confidence < 0.9) {
     resolved.amount.conflict = true;
@@ -583,6 +640,61 @@ async function extractReceipt(input) {
     extraction_method: visionInfo && visionInfo.used ? (visionInfo.mode === 'VISION_ONLY' ? 'vision' : 'hybrid') : 'local',
   };
 
+  // الحوالات الأخرى في نفس اللقطة: سجل مستقل لكل منها
+  const extraTransfers = extraBlocks.map((b) => {
+    const r2 = {};
+    for (const k of ['transaction_date', 'transaction_time', 'sender_bank', 'recipient_bank']) if (resolved[k]) r2[k] = resolved[k];
+    applyBlock(r2, b.r, `sms_block:${b.index + 1}/${blocks.length}`);
+    if (!r2.currency) r2.currency = { value: 'SAR', confidence: 0.5, source: 'default_sa' };
+    // قرينة السياق: حساب هذه الحوالة هو حساب الإرسال في الحوالة الرئيسية المؤكدة لنفس الشخص
+    const strongMain = ['exact_recipient_iban', 'exact_recipient_account', 'masked_account_with_name', 'full_name_match'].includes(cls.reason) && cls.status === 'auto_classified';
+    const ctxCat = strongMain && r2.recipient_account_last4 && resolved.sender_account_last4 && r2.recipient_account_last4.value === resolved.sender_account_last4.value ? cls.category : null;
+    const c2 = classify(r2, recipients, { nameQuality: 1, settings: input.classificationSettings || {}, contextCategory: ctxCat });
+    if (ctxCat && !c2.category && !c2.suggestions.length) c2.suggestions = [ctxCat];
+    const s2 = classifySender(r2, recipients);
+    const d2 = decideStatus({ isReceipt: true, receiptScore: 1, cls: c2, resolved: r2, warnings: [], senderCategory: s2.category });
+    if (d2.outgoing) c2.category = 'other';
+    const v2 = (f) => (r2[f] ? r2[f].value : null);
+    const a2 = v2('amount');
+    return {
+      block_index: b.index,
+      direction: b.out ? 'outgoing' : 'incoming',
+      text: b.text.trim(),
+      fields: r2,
+      record: {
+        ...record,
+        sender_name: v2('sender_name'),
+        recipient_name: v2('recipient_name'),
+        recipient_name_raw: v2('recipient_name') || v2('recipient_name_masked'),
+        recipient_category: c2.category,
+        sender_category: s2.category,
+        amount: a2,
+        amount_minor: a2 ? toMinorUnits(a2) : null,
+        currency: v2('currency') || 'SAR',
+        fees: null,
+        balance: null,
+        transaction_date: v2('transaction_date'),
+        transaction_time: v2('transaction_time'),
+        transaction_at: v2('transaction_date') ? localToIso(v2('transaction_date'), v2('transaction_time'), timezone) : null,
+        sender_account: null,
+        recipient_account: v2('recipient_account'),
+        sender_iban: null,
+        recipient_iban: v2('recipient_iban'),
+        sender_account_last4: v2('sender_account_last4'),
+        recipient_account_last4: v2('recipient_account_last4'),
+        reference_number: null,
+        transaction_status: v2('transaction_status'),
+        classification_reason: c2.reason,
+        status: d2.status,
+        needs_review: d2.status === 'needs_review',
+        review_reasons: d2.reasons,
+        suggested_categories: c2.suggestions,
+      },
+      classification: c2,
+      sender_classification: s2,
+    };
+  });
+
   const fieldConfidence = {};
   const fieldSources = {};
   for (const [k, v] of Object.entries(resolved)) {
@@ -611,6 +723,7 @@ async function extractReceipt(input) {
     warnings: ctx.warnings,
     timings: { ...ctx.timings, total: Date.now() - started },
     display_amount: amount ? formatAmount(amount, record.currency) : null,
+    extra_transfers: extraTransfers,
   };
 }
 

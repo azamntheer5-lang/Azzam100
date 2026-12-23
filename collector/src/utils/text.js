@@ -137,6 +137,19 @@ function nameTokens(str) {
 
 // تنظيف الاسم المستخرج: إزالة الكلمات اللاتينية الدخيلة القصيرة داخل اسم عربي (أخطاء OCR)
 // مع الإبقاء على الأسماء الإنجليزية الصحيحة عندما يكون الاسم كله إنجليزيًا.
+// كلمات عناوين الحقول (عربي/إنجليزي): «حساب» «الاسم» «Name» «Beneficiary» ليست أسماء أشخاص
+const FIELD_LABEL_WORDS = new Set(
+  ['حساب', 'الحساب', 'رقم', 'الاسم', 'اسم', 'الايبان', 'ايبان', 'البنك', 'بنك', 'المستفيد', 'مستفيد', 'المرسل', 'المستلم', 'من', 'الى', 'المبلغ', 'مبلغ', 'النوع', 'التاريخ', 'الوقت', 'المرجع', 'المرجعي', 'الرسوم', 'تفاصيل', 'العمليه', 'الحاله',
+   'name', 'number', 'no', 'account', 'iban', 'bank', 'beneficiary', 'from', 'to', 'amount', 'type', 'date', 'time', 'reference', 'details', 'sender', 'recipient', 'receiver', 'credit', 'debit', 'value', 'fees', 'status', 'prepared', 'for']
+);
+function isLabelToken(t) {
+  return FIELD_LABEL_WORDS.has(normalizeForMatch(t).toLowerCase());
+}
+function isFieldLabelText(str) {
+  const toks = cleanText(str).split(/\s+/).filter(Boolean);
+  return toks.length > 0 && toks.every(isLabelToken);
+}
+
 function cleanPersonName(raw) {
   let s = cleanText(raw).replace(/\n+/g, ' ');
   s = s.replace(/[|_~^`"“”«»<>{}\[\]\\]/g, ' ');
@@ -154,6 +167,9 @@ function cleanPersonName(raw) {
   } else {
     tokens = tokens.filter((t) => /[A-Za-z]/.test(t)).map((t) => t.replace(/[^A-Za-z'\-.]/g, ''));
   }
+  // عنوان حقل ملتصق بطرفي الاسم: «FARAH FAHAD ALOSAIMI Beneficiary» / «الاسم عائشه ...»
+  while (tokens.length > 1 && isLabelToken(tokens[tokens.length - 1])) tokens.pop();
+  while (tokens.length > 1 && isLabelToken(tokens[0])) tokens.shift();
   return tokens.join(' ').replace(/\s+/g, ' ').trim();
 }
 
@@ -164,6 +180,7 @@ function isLikelyPersonName(str) {
   if (st.digits > 2) return false;
   const letters = st.arabic + st.latin;
   if (letters < 3) return false;
+  if (isFieldLabelText(s)) return false;
   if (/(bank|مصرف|بنك|iban|sar|ريال|transfer|حوالة|حواله|purpose|الغرض)/i.test(s)) return false;
   return true;
 }
@@ -181,5 +198,6 @@ module.exports = {
   nameTokens,
   cleanPersonName,
   isLikelyPersonName,
+  isFieldLabelText,
   ARABIC_LETTER,
 };

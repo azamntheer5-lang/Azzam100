@@ -130,11 +130,16 @@ async function loadReceipts() {
     return loadReceipts();
   }
   if (error) throw new Error(`receipts: ${error.message}`);
-  return data || [];
+  // إيصال مربوط بأصل (duplicate_of) هو نسخة مكررة مهما كانت حالته المخزنة — لا يظهر كحوالة مستقلة
+  return (data || []).map(normDup);
+}
+function normDup(r) {
+  return r && r.duplicate_of && r.status !== 'duplicate' && !r.deleted_at ? { ...r, status: 'duplicate', _dup_fixed: true } : r;
 }
 
 async function refreshReceipt(id) {
-  const { data } = await sb.from('receipts').select(listColumns()).eq('id', id).maybeSingle();
+  const { data: row } = await sb.from('receipts').select(listColumns()).eq('id', id).maybeSingle();
+  const data = normDup(row);
   const i = S.receipts.findIndex((r) => r.id === id);
   if (data) {
     if (i >= 0) S.receipts[i] = data;
